@@ -16,7 +16,7 @@ on:
 
 jobs:
   smoke:
-    runs-on: [self-hosted, contabo]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_MODE == 'contabo' && '["self-hosted","contabo"]' || '["ubuntu-24.04"]') }}
 
     # Email verification no longer uses a mock/real inbox. The suite reads CMP's
     # own DatamailerSendAudit rows over HTTP (GET /api/datamailer/send-audits):

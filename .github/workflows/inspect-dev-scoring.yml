@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   inspect:
-    runs-on: [self-hosted, contabo]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_MODE == 'contabo' && '["self-hosted","contabo"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 10
     steps:
       - name: Read DEV homework counts (no student data or writes)

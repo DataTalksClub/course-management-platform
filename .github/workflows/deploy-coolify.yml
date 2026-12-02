@@ -58,7 +58,7 @@ env:
 
 jobs:
   test:
-    runs-on: [self-hosted, contabo]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_MODE == 'contabo' && '["self-hosted","contabo"]' || '["ubuntu-24.04"]') }}
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     services:
       postgres:
@@ -105,7 +105,7 @@ jobs:
     # Test-only runs must not publish a tag: the production poller watches GHCR.
     if: ${{ github.event_name != 'pull_request' && !inputs.test_only }}
     needs: test
-    runs-on: [self-hosted, contabo]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_MODE == 'contabo' && '["self-hosted","contabo"]' || '["ubuntu-24.04"]') }}
     outputs:
       image_tag: ${{ steps.identity.outputs.version }}
       image_digest: ${{ steps.push.outputs.digest }}
@@ -170,7 +170,7 @@ jobs:
   deploy:
     if: ${{ github.event_name != 'pull_request' }}
     needs: build-and-push
-    runs-on: [self-hosted, contabo]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_MODE == 'contabo' && '["self-hosted","contabo"]' || '["ubuntu-24.04"]') }}
     # Environment name retained for existing secrets; targets production courses.
     environment: coolify-staging
     env:
