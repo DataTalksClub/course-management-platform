@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -6,6 +6,10 @@ from zoneinfo import ZoneInfo
 from django.test import Client, TestCase, override_settings
 
 from accounts.models import CustomUser, Token
+from course_management.datamailer.client_chunking import (
+    MAX_REQUEST_BODY_BYTES,
+    request_body_size,
+)
 from courses.models import (
     ApplicationNotification,
     Course,
@@ -15,7 +19,14 @@ from courses.models import (
     RegistrationCampaign,
     Submission,
 )
-from data.models import DatamailerOutboxEvent
+from courses.registration_course_reassignment import (
+    reassign_registration_course,
+)
+from data.models import (
+    DatamailerContactEvent,
+    DatamailerOutboxEvent,
+    DatamailerOutboxStatus,
+)
 
 BERLIN = ZoneInfo("Europe/Berlin")
 
@@ -187,6 +198,8 @@ class ReassignRegistrationCourseAPITests(TestCase):
                 "target_count_after": 0,
                 "relay_removed_count": 0,
                 "relay_upserted_count": 0,
+                "relay_skipped_count": 0,
+                "relay_events_queued": 0,
                 "emails_queued": 0,
             },
         )
@@ -211,17 +224,16 @@ class ReassignRegistrationCourseAPITests(TestCase):
         ) as mock_notify, patch(
             "course_management.datamailer_outbox_dispatch."
             "dispatch_datamailer_outbox_event"
-        ):
-            with self.captureOnCommitCallbacks(execute=True):
-                res = self._post(
-                    {
-                        "from_course": "ml-zoomcamp-2026",
-                        "to_course": None,
-                        "created_from": "2026-09-28T00:00:00+02:00",
-                        "dry_run": False,
-                    },
-                    token=self.staff_token.key,
-                )
+        ) as mock_dispatch:
+            res = self._post(
+                {
+                    "from_course": "ml-zoomcamp-2026",
+                    "to_course": None,
+                    "created_from": "2026-09-28T00:00:00+02:00",
+                    "dry_run": False,
+                },
+                token=self.staff_token.key,
+            )
 
         self.assertEqual(res.status_code, 200)
         data = res.json()
@@ -232,10 +244,15 @@ class ReassignRegistrationCourseAPITests(TestCase):
         self.assertEqual(data["retained_count"], 1)
         self.assertEqual(data["target_count_before"], 0)
         self.assertEqual(data["target_count_after"], 2)
-        self.assertEqual(data["relay_removed_count"], 2)
-        self.assertEqual(data["relay_upserted_count"], 2)
+        # late_reg_1 (pending -> 1 remove) + late_reg_2 (approved -> 2 removes)
+        self.assertEqual(data["relay_removed_count"], 3)
+        # late_reg_1 consented (1 upsert); late_reg_2 accepted_newsletter=False (skipped)
+        self.assertEqual(data["relay_upserted_count"], 1)
+        self.assertEqual(data["relay_skipped_count"], 1)
+        self.assertEqual(data["relay_events_queued"], 4)
         self.assertEqual(data["emails_queued"], 0)
         mock_notify.assert_not_called()
+        mock_dispatch.assert_not_called()
         self.assertEqual(ApplicationNotification.objects.count(), 0)
 
         # Retained registration untouched
@@ -254,6 +271,11 @@ class ReassignRegistrationCourseAPITests(TestCase):
         self.assertEqual(self.late_reg_1.utm_source, "telegram")
         self.assertEqual(self.late_reg_1.user_id, self.late_learner.pk)
 
+        # Non-consenting registration moved in CMP with consent flag preserved
+        self.late_reg_2.refresh_from_db()
+        self.assertIsNone(self.late_reg_2.course_id)
+        self.assertFalse(self.late_reg_2.accepted_newsletter)
+
         # Learner enrollment & submission history preserved
         self.assertTrue(
             Enrollment.objects.filter(pk=self.late_enrollment.pk).exists()
@@ -262,14 +284,20 @@ class ReassignRegistrationCourseAPITests(TestCase):
             Submission.objects.filter(pk=self.late_submission.pk).exists()
         )
 
-        # Relay outbox events: only eligible registrations removed & upserted,
-        # no contact_payload (so consent/suppression is untouched).
-        removes = list(
-            DatamailerOutboxEvent.objects.filter(
-                event_type="recipient_list.member_remove"
-            )
-        )
-        # late_reg_1 (pending -> 1 remove) + late_reg_2 (approved -> 2 removes)
+        # Relay outbox events persisted in PENDING (deferred dispatch), no
+        # contact_payload or contact.upsert (consent/suppression untouched).
+        all_outbox = list(DatamailerOutboxEvent.objects.all())
+        self.assertEqual(len(all_outbox), 4)
+        for event in all_outbox:
+            self.assertEqual(event.status, DatamailerOutboxStatus.PENDING)
+            self.assertNotIn("contact_payload", event.payload)
+            self.assertNotEqual(event.event_type, "contact.upsert")
+
+        removes = [
+            e
+            for e in all_outbox
+            if e.event_type == "recipient_list.member_remove"
+        ]
         self.assertEqual(len(removes), 3)
         removed_keys = {
             (e.payload["list_key"], e.payload["source_object_key"])
@@ -287,38 +315,69 @@ class ReassignRegistrationCourseAPITests(TestCase):
             },
         )
 
-        bulk_upserts = list(
-            DatamailerOutboxEvent.objects.filter(
-                event_type="recipient_list.members_bulk_upsert"
-            )
-        )
-        self.assertEqual(len(bulk_upserts), 2)
-        upserts_by_list = {
-            e.payload["list_key"]: e.payload["member_sync_payload"]
-            for e in bulk_upserts
-        }
-        self.assertEqual(
-            set(upserts_by_list),
-            {"ml-zoomcamp", "ml-zoomcamp:@approved"},
-        )
-        self.assertEqual(
-            {m["source_object_key"] for m in upserts_by_list["ml-zoomcamp"]["members"]},
-            {
-                f"registration:{self.late_reg_1.pk}",
-                f"registration:{self.late_reg_2.pk}",
-            },
-        )
+        bulk_upserts = [
+            e
+            for e in all_outbox
+            if e.event_type == "recipient_list.members_bulk_upsert"
+        ]
+        self.assertEqual(len(bulk_upserts), 1)
+        self.assertEqual(bulk_upserts[0].payload["list_key"], "ml-zoomcamp")
         self.assertEqual(
             {
                 m["source_object_key"]
-                for m in upserts_by_list["ml-zoomcamp:@approved"]["members"]
+                for m in bulk_upserts[0].payload["member_sync_payload"][
+                    "members"
+                ]
             },
-            {f"registration:{self.late_reg_2.pk}"},
+            {f"registration:{self.late_reg_1.pk}"},
         )
 
         # Idempotent re-run does nothing
-        with self.captureOnCommitCallbacks(execute=True):
-            res_2 = self._post(
+        res_2 = self._post(
+            {
+                "from_course": "ml-zoomcamp-2026",
+                "to_course": None,
+                "created_from": "2026-09-28T00:00:00+02:00",
+                "dry_run": False,
+            },
+            token=self.staff_token.key,
+        )
+        self.assertEqual(res_2.status_code, 200)
+        self.assertEqual(res_2.json()["eligible_count"], 0)
+        self.assertEqual(res_2.json()["reassigned_count"], 0)
+        self.assertEqual(res_2.json()["relay_events_queued"], 0)
+
+    def test_outbox_enqueue_failure_rolls_back_reassignment(self):
+        DatamailerOutboxEvent.objects.all().delete()
+        with patch(
+            "courses.registration_course_reassignment."
+            "enqueue_datamailer_outbox_events",
+            side_effect=RuntimeError("outbox db failure"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "outbox db failure"):
+                reassign_registration_course(
+                    self.campaign,
+                    None,
+                    from_course=self.course,
+                    created_from=datetime(2026, 9, 28, 0, 0, 0, tzinfo=BERLIN),
+                    apply=True,
+                )
+
+        # Reassignment rolled back completely
+        self.late_reg_1.refresh_from_db()
+        self.late_reg_2.refresh_from_db()
+        self.assertEqual(self.late_reg_1.course_id, self.course.pk)
+        self.assertEqual(self.late_reg_2.course_id, self.course.pk)
+        self.assertEqual(DatamailerOutboxEvent.objects.count(), 0)
+
+    @override_settings(RELAY_OUTBOX_DISPATCH_IMMEDIATELY=True)
+    def test_deferred_dispatch_even_when_immediate_setting_enabled(self):
+        DatamailerOutboxEvent.objects.all().delete()
+        with patch(
+            "course_management.datamailer_outbox_dispatch."
+            "dispatch_datamailer_outbox_event"
+        ) as mock_dispatch:
+            res = self._post(
                 {
                     "from_course": "ml-zoomcamp-2026",
                     "to_course": None,
@@ -327,9 +386,203 @@ class ReassignRegistrationCourseAPITests(TestCase):
                 },
                 token=self.staff_token.key,
             )
-        self.assertEqual(res_2.status_code, 200)
-        self.assertEqual(res_2.json()["eligible_count"], 0)
-        self.assertEqual(res_2.json()["reassigned_count"], 0)
+
+        self.assertEqual(res.status_code, 200)
+        mock_dispatch.assert_not_called()
+        self.assertEqual(DatamailerOutboxEvent.objects.count(), 4)
+        self.assertEqual(
+            DatamailerOutboxEvent.objects.filter(
+                status=DatamailerOutboxStatus.PENDING
+            ).count(),
+            4,
+        )
+
+    def test_skips_suppressed_and_opted_out_contacts_and_respects_resubscribe(
+        self,
+    ):
+        DatamailerOutboxEvent.objects.all().delete()
+        t0 = datetime(2026, 10, 1, 10, 0, 0, tzinfo=BERLIN)
+        t1 = t0 + timedelta(hours=1)
+        late_ts = datetime(2026, 10, 2, 12, 0, 0, tzinfo=BERLIN)
+
+        regs = {
+            name: self._make_reg(
+                f"{name}@example.com",
+                created_at=late_ts,
+                accepted_newsletter=True,
+                status=CourseRegistration.Status.PENDING,
+            )
+            for name in (
+                "bounced",
+                "complained",
+                "unsub-global",
+                "unsub-course",
+                "unsub-deadlines",
+                "resubbed",
+                "bounced-resub",
+            )
+        }
+
+        DatamailerContactEvent.objects.create(
+            event_id="evt-bounce",
+            event_type="contact.hard_bounced",
+            email="bounced@example.com",
+            occurred_at=t0,
+        )
+        DatamailerContactEvent.objects.create(
+            event_id="evt-complaint",
+            event_type="contact.complained",
+            email="complained@example.com",
+            occurred_at=t0,
+        )
+        DatamailerContactEvent.objects.create(
+            event_id="evt-unsub-global",
+            event_type="subscription.unsubscribed",
+            email="unsub-global@example.com",
+            preference_key="",
+            occurred_at=t0,
+        )
+        DatamailerContactEvent.objects.create(
+            event_id="evt-unsub-course",
+            event_type="subscription.unsubscribed",
+            email="unsub-course@example.com",
+            preference_key="email_course_updates",
+            occurred_at=t0,
+        )
+        DatamailerContactEvent.objects.create(
+            event_id="evt-unsub-deadlines",
+            event_type="subscription.unsubscribed",
+            email="unsub-deadlines@example.com",
+            preference_key="email_deadline_reminders",
+            occurred_at=t0,
+        )
+        DatamailerContactEvent.objects.create(
+            event_id="evt-resub-1",
+            event_type="subscription.unsubscribed",
+            email="resubbed@example.com",
+            preference_key="",
+            occurred_at=t0,
+        )
+        DatamailerContactEvent.objects.create(
+            event_id="evt-resub-2",
+            event_type="subscription.resubscribed",
+            email="resubbed@example.com",
+            preference_key="",
+            occurred_at=t1,
+        )
+        DatamailerContactEvent.objects.create(
+            event_id="evt-bounced-resub-1",
+            event_type="contact.hard_bounced",
+            email="bounced-resub@example.com",
+            occurred_at=t0,
+        )
+        DatamailerContactEvent.objects.create(
+            event_id="evt-bounced-resub-2",
+            event_type="subscription.resubscribed",
+            email="bounced-resub@example.com",
+            preference_key="",
+            occurred_at=t1,
+        )
+
+        res = self._post(
+            {
+                "from_course": "ml-zoomcamp-2026",
+                "to_course": None,
+                "registration_ids": [r.pk for r in regs.values()],
+                "dry_run": False,
+            },
+            token=self.staff_token.key,
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["reassigned_count"], 7)
+        self.assertEqual(data["relay_removed_count"], 7)
+        self.assertEqual(data["relay_upserted_count"], 2)
+        self.assertEqual(data["relay_skipped_count"], 5)
+
+        bulk_events = DatamailerOutboxEvent.objects.filter(
+            event_type="recipient_list.members_bulk_upsert"
+        )
+        upserted_emails = {
+            m["email"]
+            for e in bulk_events
+            for m in e.payload["member_sync_payload"]["members"]
+        }
+        self.assertEqual(
+            upserted_emails,
+            {"unsub-deadlines@example.com", "resubbed@example.com"},
+        )
+
+    def test_bulk_upsert_chunks_respect_provider_batch_limits(self):
+        DatamailerOutboxEvent.objects.all().delete()
+        late_ts = datetime(2026, 10, 5, 12, 0, 0, tzinfo=BERLIN)
+        created_ids = []
+        for idx in range(30):
+            reg = self._make_reg(
+                f"batch-learner-{idx:03d}@example.com",
+                created_at=late_ts,
+                accepted_newsletter=True,
+                status=CourseRegistration.Status.PENDING,
+            )
+            created_ids.append(reg.pk)
+
+        res = self._post(
+            {
+                "from_course": "ml-zoomcamp-2026",
+                "to_course": None,
+                "registration_ids": created_ids,
+                "dry_run": False,
+            },
+            token=self.staff_token.key,
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["reassigned_count"], 30)
+        self.assertEqual(data["relay_removed_count"], 30)
+        self.assertEqual(data["relay_upserted_count"], 30)
+        self.assertEqual(data["relay_skipped_count"], 0)
+
+        bulk_events = list(
+            DatamailerOutboxEvent.objects.filter(
+                event_type="recipient_list.members_bulk_upsert"
+            )
+        )
+        self.assertGreater(len(bulk_events), 1)
+        self.assertEqual(data["relay_events_queued"], 30 + len(bulk_events))
+
+        seen_keys = []
+        for event in bulk_events:
+            sync_payload = event.payload["member_sync_payload"]
+            self.assertLessEqual(
+                request_body_size(sync_payload),
+                MAX_REQUEST_BODY_BYTES,
+            )
+            seen_keys.extend(
+                m["source_object_key"] for m in sync_payload["members"]
+            )
+        self.assertEqual(len(seen_keys), 30)
+        self.assertEqual(len(set(seen_keys)), 30)
+
+    @override_settings(RELAY_URL="", RELAY_API_KEY="")
+    def test_relay_unconfigured_reports_zero_relay_counts(self):
+        DatamailerOutboxEvent.objects.all().delete()
+        res = self._post(
+            {
+                "from_course": "ml-zoomcamp-2026",
+                "to_course": None,
+                "created_from": "2026-09-28T00:00:00+02:00",
+                "dry_run": False,
+            },
+            token=self.staff_token.key,
+        )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["reassigned_count"], 2)
+        self.assertEqual(data["relay_removed_count"], 0)
+        self.assertEqual(data["relay_upserted_count"], 0)
+        self.assertEqual(data["relay_skipped_count"], 0)
+        self.assertEqual(data["relay_events_queued"], 0)
+        self.assertEqual(DatamailerOutboxEvent.objects.count(), 0)
 
     def test_validation_errors(self):
         res_missing = self._post({}, token=self.staff_token.key)

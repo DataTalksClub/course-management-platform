@@ -335,6 +335,8 @@ COURSE_REGISTRATION_REASSIGN_COURSE_RESULT_SCHEMA = {
         "target_count_after",
         "relay_removed_count",
         "relay_upserted_count",
+        "relay_skipped_count",
+        "relay_events_queued",
         "emails_queued",
     ],
     "properties": {
@@ -351,6 +353,8 @@ COURSE_REGISTRATION_REASSIGN_COURSE_RESULT_SCHEMA = {
         "target_count_after": {"type": "integer"},
         "relay_removed_count": {"type": "integer"},
         "relay_upserted_count": {"type": "integer"},
+        "relay_skipped_count": {"type": "integer"},
+        "relay_events_queued": {"type": "integer"},
         "emails_queued": {"type": "integer"},
     },
 }

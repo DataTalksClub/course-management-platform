@@ -5,43 +5,64 @@ application notification is queued, no approval side effects replay, and
 registration identity, consent flags, email confirmation, and learner
 enrollment/submission history remain untouched.
 
-Only eligible registrations' Relay list memberships are reconciled (removed
-from old list, bulk-upserted into new list) without touching contact
-subscription/suppression status and without sending mail.
+All applicable Relay outbox operations are persisted in the same database
+transaction as the registration update with deferred dispatch (never
+synchronous HTTP in request/transaction scope). Opted-out, suppressed, or
+non-consenting registrations are still removed from the old cohort's list
+when moved, and are skipped from target waitlist/cohort mailing-list upserts
+without touching contact subscription/suppression status and without sending
+mail.
 """
 
 from collections import OrderedDict
 import copy
 from dataclasses import dataclass
 from datetime import datetime
-from functools import partial
 from uuid import uuid4
 
 from django.db import transaction
 
 from course_management.datamailer.client import DatamailerConfig
+from course_management.datamailer.client_chunking import (
+    chunk_payload_by_members,
+)
 from course_management.datamailer.keys import datamailer_ordering_key
 from course_management.datamailer.payloads.base import (
     removed_recipient_list_member_payload,
+)
+from course_management.datamailer.payloads.registration_common import (
+    registration_email,
 )
 from course_management.datamailer.payloads.registration_members import (
     approved_registration_recipient_list_payload,
     registration_recipient_list_payload,
 )
+from course_management.datamailer.payloads.send import (
+    recipient_list_member_sync_payload,
+)
 from course_management.datamailer.recipient_list_batches import (
     add_member_to_batches,
-)
-from course_management.datamailer.sync.bulk import (
-    RecipientListBulkUpsertData,
-    enqueue_recipient_list_bulk_upsert,
 )
 from course_management.datamailer_outbox import (
     DatamailerOutboxEventData,
     enqueue_datamailer_outbox_events,
 )
 from courses.models import Course, CourseRegistration
+from data.models import DatamailerContactEvent
 
 UNSET = object()
+DB_UPDATE_BATCH_SIZE = 500
+MAX_BULK_UPSERT_MEMBERS = 100
+SUPPRESSION_EVENT_TYPES = (
+    "contact.hard_bounced",
+    "contact.complained",
+)
+SUBSCRIPTION_EVENT_TYPES = (
+    "subscription.unsubscribed",
+    "subscription.resubscribed",
+)
+CONSENT_EVENT_TYPES = SUPPRESSION_EVENT_TYPES + SUBSCRIPTION_EVENT_TYPES
+WAITLIST_PREFERENCE_KEYS = ("", "email_course_updates")
 
 
 class CourseReassignmentError(Exception):
@@ -50,6 +71,14 @@ class CourseReassignmentError(Exception):
         self.code = code
         self.message = message
         self.status = status
+
+
+@dataclass(frozen=True)
+class _RelayReconcileCounts:
+    removed_count: int = 0
+    upserted_count: int = 0
+    skipped_count: int = 0
+    events_queued: int = 0
 
 
 @dataclass(frozen=True)
@@ -67,6 +96,8 @@ class CourseReassignmentResult:
     target_count_after: int
     relay_removed_count: int
     relay_upserted_count: int
+    relay_skipped_count: int = 0
+    relay_events_queued: int = 0
     emails_queued: int = 0
 
 
@@ -96,19 +127,96 @@ def _exclude_already_in_target(qs, to_course: Course | None):
     return qs.exclude(course=to_course)
 
 
+def _opted_out_or_suppressed_emails(emails: set[str]) -> set[str]:
+    """Return normalized emails suppressed or opted out in Relay callbacks."""
+    if not emails:
+        return set()
+
+    sorted_emails = sorted(emails)
+    blocked: set[str] = set()
+    sub_events_by_email: dict[str, list[dict]] = {}
+
+    for start in range(0, len(sorted_emails), DB_UPDATE_BATCH_SIZE):
+        batch = sorted_emails[start : start + DB_UPDATE_BATCH_SIZE]
+        rows = DatamailerContactEvent.objects.filter(
+            email__in=batch,
+            event_type__in=CONSENT_EVENT_TYPES,
+        ).values(
+            "id",
+            "email",
+            "event_type",
+            "preference_key",
+            "occurred_at",
+            "created_at",
+        )
+        for row in rows:
+            email = (row["email"] or "").strip().lower()
+            if not email:
+                continue
+            if row["event_type"] in SUPPRESSION_EVENT_TYPES:
+                blocked.add(email)
+            elif row["preference_key"] in WAITLIST_PREFERENCE_KEYS:
+                sub_events_by_email.setdefault(email, []).append(row)
+
+    for email, events in sub_events_by_email.items():
+        if email in blocked:
+            continue
+        events.sort(
+            key=lambda e: (e["occurred_at"] or e["created_at"], e["id"])
+        )
+        global_unsubscribed = False
+        course_updates_unsubscribed = False
+        for event in events:
+            is_unsub = event["event_type"] == "subscription.unsubscribed"
+            if event["preference_key"] == "":
+                global_unsubscribed = is_unsub
+            elif event["preference_key"] == "email_course_updates":
+                course_updates_unsubscribed = is_unsub
+        if global_unsubscribed or course_updates_unsubscribed:
+            blocked.add(email)
+
+    return blocked
+
+
+def _is_eligible_for_target_list_upsert(
+    registration: CourseRegistration,
+    blocked_emails: set[str],
+) -> bool:
+    if not registration.accepted_newsletter:
+        return False
+    email = registration_email(registration)
+    if not email or email in blocked_emails:
+        return False
+    return True
+
+
+def _chunk_bulk_upsert_payload(member_sync_payload: dict) -> list[dict]:
+    members = member_sync_payload.get("members") or []
+    if not members:
+        return []
+    chunks: list[dict] = []
+    for start in range(0, len(members), MAX_BULK_UPSERT_MEMBERS):
+        sliced = {
+            **member_sync_payload,
+            "members": members[start : start + MAX_BULK_UPSERT_MEMBERS],
+        }
+        chunks.extend(chunk_payload_by_members(sliced))
+    return chunks
+
+
 def _reconcile_reassigned_relay(
     campaign_slug: str,
     old_snapshots: list[CourseRegistration],
     new_snapshots: list[CourseRegistration],
-) -> None:
-    """Remove old list memberships and bulk-upsert new ones for moved rows."""
+) -> _RelayReconcileCounts:
+    """Persist deferred outbox events for old removals and eligible upserts."""
     config = DatamailerConfig.from_settings()
     if config is None:
-        return
+        return _RelayReconcileCounts()
 
     run_id = uuid4().hex[:12]
 
-    remove_events = []
+    remove_events: list[DatamailerOutboxEventData] = []
     for old_reg in old_snapshots:
         list_payloads = [registration_recipient_list_payload(old_reg)]
         if old_reg.status == CourseRegistration.Status.APPROVED:
@@ -141,31 +249,68 @@ def _reconcile_reassigned_relay(
                 )
             )
 
-    if remove_events:
-        enqueue_datamailer_outbox_events(remove_events)
+    candidate_emails = {
+        email
+        for new_reg in new_snapshots
+        if (email := registration_email(new_reg))
+    }
+    blocked_emails = _opted_out_or_suppressed_emails(candidate_emails)
 
     batches: OrderedDict = OrderedDict()
+    upserted_members = 0
+    skipped_registrations = 0
     for new_reg in new_snapshots:
+        if not _is_eligible_for_target_list_upsert(new_reg, blocked_emails):
+            skipped_registrations += 1
+            continue
         item = registration_recipient_list_payload(new_reg)
         if item is not None:
             add_member_to_batches(batches, item)
+            upserted_members += 1
         if new_reg.status == CourseRegistration.Status.APPROVED:
             approved_item = approved_registration_recipient_list_payload(
                 new_reg
             )
             if approved_item is not None:
                 add_member_to_batches(batches, approved_item)
+                upserted_members += 1
 
+    bulk_upsert_events: list[DatamailerOutboxEventData] = []
     for list_key, batch_payload in batches.items():
-        enqueue_recipient_list_bulk_upsert(
-            RecipientListBulkUpsertData(
-                config=config,
-                list_key=list_key,
-                payload=batch_payload,
-                idempotency_key=f"reassign:{run_id}:{list_key}",
-                ordering_key=f"campaign:{campaign_slug}",
-            )
+        member_sync_payload = recipient_list_member_sync_payload(
+            config,
+            batch_payload,
         )
+        for chunk_idx, chunk_payload in enumerate(
+            _chunk_bulk_upsert_payload(member_sync_payload),
+            start=1,
+        ):
+            bulk_upsert_events.append(
+                DatamailerOutboxEventData(
+                    event_type="recipient_list.members_bulk_upsert",
+                    idempotency_key=(
+                        "recipient-list.members-bulk-upsert:"
+                        f"reassign:{run_id}:{list_key}:{chunk_idx}"
+                    ),
+                    ordering_key=f"campaign:{campaign_slug}",
+                    payload={
+                        "list_key": list_key,
+                        "member_sync_payload": chunk_payload,
+                    },
+                    dispatch_immediately=False,
+                )
+            )
+
+    all_events = [*remove_events, *bulk_upsert_events]
+    enqueued = (
+        enqueue_datamailer_outbox_events(all_events) if all_events else []
+    )
+    return _RelayReconcileCounts(
+        removed_count=len(remove_events),
+        upserted_count=upserted_members,
+        skipped_count=skipped_registrations,
+        events_queued=len(enqueued),
+    )
 
 
 def reassign_registration_course(
@@ -246,6 +391,8 @@ def reassign_registration_course(
             target_count_after=target_count_before,
             relay_removed_count=0,
             relay_upserted_count=0,
+            relay_skipped_count=0,
+            relay_events_queued=0,
             emails_queued=0,
         )
 
@@ -260,13 +407,12 @@ def reassign_registration_course(
         old_snapshots = [copy.copy(reg) for reg in locked_rows]
         eligible_ids = [reg.pk for reg in old_snapshots]
 
-        reassigned_count = (
-            CourseRegistration.objects.filter(pk__in=eligible_ids).update(
-                course=to_course
-            )
-            if eligible_ids
-            else 0
-        )
+        reassigned_count = 0
+        for start in range(0, len(eligible_ids), DB_UPDATE_BATCH_SIZE):
+            batch_ids = eligible_ids[start : start + DB_UPDATE_BATCH_SIZE]
+            reassigned_count += CourseRegistration.objects.filter(
+                pk__in=batch_ids
+            ).update(course=to_course)
 
         new_snapshots = []
         to_course_id = to_course.pk if to_course is not None else None
@@ -282,18 +428,12 @@ def reassign_registration_course(
         else:
             retained_count = campaign_total - reassigned_count
 
-        relay_removed_count = 0
-        relay_upserted_count = 0
+        relay_counts = _RelayReconcileCounts()
         if reconcile_relay and old_snapshots:
-            relay_removed_count = len(old_snapshots)
-            relay_upserted_count = len(new_snapshots)
-            transaction.on_commit(
-                partial(
-                    _reconcile_reassigned_relay,
-                    campaign.slug,
-                    old_snapshots,
-                    new_snapshots,
-                )
+            relay_counts = _reconcile_reassigned_relay(
+                campaign.slug,
+                old_snapshots,
+                new_snapshots,
             )
 
     return CourseReassignmentResult(
@@ -308,7 +448,9 @@ def reassign_registration_course(
         retained_count=retained_count,
         target_count_before=target_count_before,
         target_count_after=target_count_after,
-        relay_removed_count=relay_removed_count,
-        relay_upserted_count=relay_upserted_count,
+        relay_removed_count=relay_counts.removed_count,
+        relay_upserted_count=relay_counts.upserted_count,
+        relay_skipped_count=relay_counts.skipped_count,
+        relay_events_queued=relay_counts.events_queued,
         emails_queued=0,
     )

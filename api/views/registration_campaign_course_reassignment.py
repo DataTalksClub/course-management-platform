@@ -145,6 +145,8 @@ def reassign_registration_course_payload(campaign, request):
         "target_count_after": result.target_count_after,
         "relay_removed_count": result.relay_removed_count,
         "relay_upserted_count": result.relay_upserted_count,
+        "relay_skipped_count": result.relay_skipped_count,
+        "relay_events_queued": result.relay_events_queued,
         "emails_queued": result.emails_queued,
     }
     return payload, None
