@@ -8,7 +8,11 @@ from django.utils import timezone
 from course_management.worker_lock import worker_lock
 
 from course_management.observability import record_event
-from course_management.datamailer_outbox import RETRYABLE_STATUSES
+from course_management.datamailer_outbox import (
+    REASSIGNMENT_ORDERING_KEY_PREFIX,
+    RETRYABLE_STATUSES,
+    reassignment_outbox_predecessors,
+)
 from course_management.datamailer_outbox_senders import send_event
 from course_management.datamailer_outbox_retry import (
     retry_delay,
@@ -60,6 +64,13 @@ def claim_outbox_event(event):
             or locked.next_attempt_at > now
         ):
             return False
+        # A retrying or failed predecessor must acknowledge before a move's
+        # additions or a later move in the same campaign can overtake it.
+        if locked.ordering_key.startswith(REASSIGNMENT_ORDERING_KEY_PREFIX):
+            if reassignment_outbox_predecessors(
+                locked.pk, locked.ordering_key
+            ).exists():
+                return False
         mark_processing(locked)
         return True
 

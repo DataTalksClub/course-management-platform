@@ -3,12 +3,20 @@ import json
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+import requests
 from django.test import Client, TestCase, override_settings
+from django.utils import timezone
 
 from accounts.models import CustomUser, Token
 from course_management.datamailer.client_chunking import (
     MAX_REQUEST_BODY_BYTES,
     request_body_size,
+)
+from course_management.datamailer_outbox_dispatch import (
+    dispatch_datamailer_outbox_event,
+)
+from course_management.datamailer_outbox_runs import (
+    process_due_datamailer_outbox,
 )
 from courses.models import (
     ApplicationNotification,
@@ -26,6 +34,7 @@ from data.models import (
     DatamailerContactEvent,
     DatamailerOutboxEvent,
     DatamailerOutboxStatus,
+    DatamailerSendAudit,
 )
 
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -249,7 +258,7 @@ class ReassignRegistrationCourseAPITests(TestCase):
         # late_reg_1 consented (1 upsert); late_reg_2 accepted_newsletter=False (skipped)
         self.assertEqual(data["relay_upserted_count"], 1)
         self.assertEqual(data["relay_skipped_count"], 1)
-        self.assertEqual(data["relay_events_queued"], 4)
+        self.assertEqual(data["relay_events_queued"], 3)
         self.assertEqual(data["emails_queued"], 0)
         mock_notify.assert_not_called()
         mock_dispatch.assert_not_called()
@@ -287,7 +296,7 @@ class ReassignRegistrationCourseAPITests(TestCase):
         # Relay outbox events persisted in PENDING (deferred dispatch), no
         # contact_payload or contact.upsert (consent/suppression untouched).
         all_outbox = list(DatamailerOutboxEvent.objects.all())
-        self.assertEqual(len(all_outbox), 4)
+        self.assertEqual(len(all_outbox), 3)
         for event in all_outbox:
             self.assertEqual(event.status, DatamailerOutboxStatus.PENDING)
             self.assertNotIn("contact_payload", event.payload)
@@ -296,12 +305,13 @@ class ReassignRegistrationCourseAPITests(TestCase):
         removes = [
             e
             for e in all_outbox
-            if e.event_type == "recipient_list.member_remove"
+            if e.event_type == "recipient_list.members_bulk_remove"
         ]
-        self.assertEqual(len(removes), 3)
+        self.assertEqual(len(removes), 2)
         removed_keys = {
-            (e.payload["list_key"], e.payload["source_object_key"])
+            (e.payload["list_key"], key)
             for e in removes
+            for key in e.payload["source_object_keys"]
         }
         self.assertEqual(
             removed_keys,
@@ -389,12 +399,12 @@ class ReassignRegistrationCourseAPITests(TestCase):
 
         self.assertEqual(res.status_code, 200)
         mock_dispatch.assert_not_called()
-        self.assertEqual(DatamailerOutboxEvent.objects.count(), 4)
+        self.assertEqual(DatamailerOutboxEvent.objects.count(), 3)
         self.assertEqual(
             DatamailerOutboxEvent.objects.filter(
                 status=DatamailerOutboxStatus.PENDING
             ).count(),
-            4,
+            3,
         )
 
     def test_skips_suppressed_and_opted_out_contacts_and_respects_resubscribe(
@@ -548,7 +558,7 @@ class ReassignRegistrationCourseAPITests(TestCase):
             )
         )
         self.assertGreater(len(bulk_events), 1)
-        self.assertEqual(data["relay_events_queued"], 30 + len(bulk_events))
+        self.assertEqual(data["relay_events_queued"], 1 + len(bulk_events))
 
         seen_keys = []
         for event in bulk_events:
@@ -562,6 +572,207 @@ class ReassignRegistrationCourseAPITests(TestCase):
             )
         self.assertEqual(len(seen_keys), 30)
         self.assertEqual(len(set(seen_keys)), 30)
+
+    @override_settings(RELAY_RATE_LIMIT_BUDGET=0)
+    def test_waitlist_move_of_1571_registrations_dispatches_scoped_batches(self):
+        DatamailerOutboxEvent.objects.all().delete()
+        registrations = CourseRegistration.objects.bulk_create(
+            [
+                CourseRegistration(
+                    campaign=self.campaign,
+                    course=self.course,
+                    email=f"move-{index:04d}@example.com",
+                    email_normalized=f"move-{index:04d}@example.com",
+                    name="Synthetic Learner",
+                    status=(
+                        CourseRegistration.Status.APPROVED
+                        if index < 171
+                        else CourseRegistration.Status.PENDING
+                    ),
+                    accepted_newsletter=index % 4 == 0,
+                )
+                for index in range(1571)
+            ]
+        )
+        other_campaign = RegistrationCampaign.objects.create(
+            slug="other-campaign", title="Other campaign"
+        )
+        unrelated = CourseRegistration.objects.create(
+            campaign=other_campaign,
+            course=self.course,
+            email="other@example.com",
+            name="Other learner",
+        )
+        DatamailerOutboxEvent.objects.all().delete()
+        keys = [f"registration:{reg.pk}" for reg in registrations]
+        expected = {
+            "ml-zoomcamp-2026": keys,
+            "ml-zoomcamp-2026:@approved": keys[:171],
+        }
+        added = {"ml-zoomcamp": [], "ml-zoomcamp:@approved": []}
+        seen_removals = {list_key: [] for list_key in expected}
+        http_response = requests.Response()
+        http_response.status_code = 200
+        http_response._content = b"{}"
+
+        def fake_relay(method, url, *, json, headers, timeout):
+            self.assertEqual(method, "POST")
+            self.assertEqual(headers["Authorization"], "Bearer test-key")
+            self.assertEqual(json["audience"], "dtc")
+            self.assertEqual(json["client"], "cmp")
+            prefix = "https://relay.example.com/api/recipient-lists/"
+            self.assertTrue(url.startswith(prefix))
+            list_key, operation = url[len(prefix) :].split("/members/")
+            if operation == "bulk-remove":
+                self.assertEqual(
+                    set(json), {"audience", "client", "source_object_keys"}
+                )
+                chunk = json["source_object_keys"]
+                self.assertGreater(len(chunk), 0)
+                self.assertLessEqual(len(chunk), 100)
+                seen_removals[list_key].extend(chunk)
+            else:
+                self.assertEqual(operation, "bulk-upsert")
+                self.assertEqual(seen_removals, expected)
+                added[list_key].extend(
+                    member["source_object_key"] for member in json["members"]
+                )
+            return http_response
+
+        with patch("requests.Session.request", side_effect=fake_relay) as http:
+            response = self._post(
+                {
+                    "from_course": self.course.slug,
+                    "to_course": None,
+                    "registration_ids": [reg.pk for reg in registrations]
+                    + [unrelated.pk],
+                    "dry_run": False,
+                },
+                token=self.staff_token.key,
+            )
+            self.assertEqual(response.status_code, 200)
+            http.assert_not_called()
+            counts = process_due_datamailer_outbox(limit=1000)
+
+        result = response.json()
+        self.assertEqual(result["reassigned_count"], 1571)
+        self.assertEqual(result["relay_removed_count"], 1742)
+        self.assertEqual(result["relay_upserted_count"], 436)
+        self.assertEqual(result["relay_skipped_count"], 1178)
+        self.assertEqual(result["emails_queued"], 0)
+        self.assertEqual(seen_removals, expected)
+        self.assertEqual(
+            added, {"ml-zoomcamp": keys[::4], "ml-zoomcamp:@approved": keys[:171:4]}
+        )
+        unrelated.refresh_from_db()
+        self.assertEqual(unrelated.course_id, self.course.pk)
+        self.assertFalse(DatamailerSendAudit.objects.exists())
+        removes = [
+            call
+            for call in http.call_args_list
+            if call.args[1].endswith("/bulk-remove")
+        ]
+        self.assertEqual(len(removes), 18)
+        self.assertEqual(http.call_count, result["relay_events_queued"])
+        self.assertEqual(counts["acked"], http.call_count)
+        self.assertEqual(
+            DatamailerOutboxEvent.objects.values("idempotency_key").distinct().count(),
+            http.call_count,
+        )
+
+    @override_settings(RELAY_RATE_LIMIT_BUDGET=0, RELAY_STRICT=False)
+    def test_retry_reuses_removal_payload_and_blocks_its_upsert(self):
+        DatamailerOutboxEvent.objects.all().delete()
+        self.assertEqual(
+            self._post(
+                {
+                    "from_course": self.course.slug,
+                    "to_course": None,
+                    "registration_ids": [self.late_reg_1.pk],
+                    "dry_run": False,
+                },
+                token=self.staff_token.key,
+            ).status_code,
+            200,
+        )
+        removal = DatamailerOutboxEvent.objects.get(
+            event_type="recipient_list.members_bulk_remove"
+        )
+        upsert = DatamailerOutboxEvent.objects.get(
+            event_type="recipient_list.members_bulk_upsert"
+        )
+        ok_response = requests.Response()
+        ok_response.status_code = 200
+        ok_response._content = b"{}"
+        with patch(
+            "requests.Session.request",
+            side_effect=[
+                requests.Timeout("Relay response lost"),
+                ok_response,
+                ok_response,
+            ],
+        ) as http:
+            process_due_datamailer_outbox()
+            self.assertEqual(http.call_count, 1)
+            removal.refresh_from_db()
+            upsert.refresh_from_db()
+            self.assertEqual(removal.status, DatamailerOutboxStatus.RETRYING)
+            self.assertEqual(upsert.status, DatamailerOutboxStatus.PENDING)
+            first_key = removal.idempotency_key
+
+            dispatch_datamailer_outbox_event(upsert)
+            self.assertEqual(http.call_count, 1)
+            DatamailerOutboxEvent.objects.filter(pk=removal.pk).update(
+                next_attempt_at=timezone.now()
+            )
+            dispatch_datamailer_outbox_event(removal)
+            dispatch_datamailer_outbox_event(upsert)
+
+        first_remove, retried_remove, add = http.call_args_list
+        self.assertEqual(first_remove, retried_remove)
+        self.assertTrue(first_remove.args[1].endswith("/bulk-remove"))
+        self.assertTrue(add.args[1].endswith("/bulk-upsert"))
+        removal.refresh_from_db()
+        upsert.refresh_from_db()
+        self.assertEqual(removal.idempotency_key, first_key)
+        self.assertEqual(removal.attempt_count, 2)
+        self.assertEqual(removal.status, DatamailerOutboxStatus.ACKED)
+        self.assertEqual(upsert.status, DatamailerOutboxStatus.ACKED)
+
+    @override_settings(RELAY_RATE_LIMIT_BUDGET=0)
+    def test_queued_legacy_removal_still_dispatches(self):
+        DatamailerOutboxEvent.objects.all().delete()
+        event = DatamailerOutboxEvent.objects.create(
+            event_type="recipient_list.member_remove",
+            event_id="legacy-reassignment-test",
+            idempotency_key="recipient-list.member-remove:reassign:old",
+            ordering_key="registration:123",
+            payload={
+                "list_key": self.course.slug,
+                "source_object_key": "registration:123",
+                "label": "registration_reassign",
+                "object_id": 123,
+            },
+            occurred_at=timezone.now(),
+        )
+        response = requests.Response()
+        response.status_code = 204
+        with patch("requests.Session.request", return_value=response) as http:
+            dispatch_datamailer_outbox_event(event)
+        http.assert_called_once()
+        self.assertEqual(
+            http.call_args.args,
+            (
+                "DELETE",
+                "https://relay.example.com/api/recipient-lists/"
+                f"{self.course.slug}/members/registration:123",
+            ),
+        )
+        self.assertEqual(
+            http.call_args.kwargs["json"], {"audience": "dtc", "client": "cmp"}
+        )
+        event.refresh_from_db()
+        self.assertEqual(event.status, DatamailerOutboxStatus.ACKED)
 
     @override_settings(RELAY_URL="", RELAY_API_KEY="")
     def test_relay_unconfigured_reports_zero_relay_counts(self):

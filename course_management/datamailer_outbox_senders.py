@@ -30,6 +30,13 @@ def send_recipient_list_member_remove_event(client, payload):
     )
 
 
+def send_recipient_list_members_bulk_remove_event(client, payload):
+    return client.recipient_lists.members.bulk_remove(
+        payload["list_key"],
+        payload["source_object_keys"],
+    )
+
+
 def send_recipient_list_members_bulk_upsert_event(client, payload):
     list_key = payload["list_key"]
     member_sync_payload = payload["member_sync_payload"]
@@ -114,6 +121,9 @@ def send_contact_preference_update_event(client, payload):
 RELAY_OUTBOX_EVENT_SENDERS = {
     "recipient_list.member_upsert": send_recipient_list_member_upsert_event,
     "recipient_list.member_remove": send_recipient_list_member_remove_event,
+    "recipient_list.members_bulk_remove": (
+        send_recipient_list_members_bulk_remove_event
+    ),
     "recipient_list.members_bulk_upsert": (
         send_recipient_list_members_bulk_upsert_event
     ),

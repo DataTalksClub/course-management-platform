@@ -2,10 +2,14 @@ import logging
 import time
 from datetime import timedelta
 
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
-from course_management.datamailer_outbox import RETRYABLE_STATUSES
+from course_management.datamailer_outbox import (
+    REASSIGNMENT_ORDERING_KEY_PREFIX,
+    RETRYABLE_STATUSES,
+    reassignment_outbox_predecessors,
+)
 from course_management.datamailer_outbox_dispatch import (
     dispatch_datamailer_outbox_event,
 )
@@ -67,11 +71,25 @@ def process_due_datamailer_outbox(
 
 def due_outbox_event_ids(limit):
     now = timezone.now()
-    event_ids = DatamailerOutboxEvent.objects.filter(
+    due = (
         Q(status__in=RETRYABLE_STATUSES, next_attempt_at__lte=now)
-        | Q(status=DatamailerOutboxStatus.PROCESSING,
-            last_attempt_at__lte=now-timedelta(seconds=240))
-        | Q(status=DatamailerOutboxStatus.PROCESSING, last_attempt_at__isnull=True),
+        | Q(
+            status=DatamailerOutboxStatus.PROCESSING,
+            last_attempt_at__lte=now - timedelta(seconds=240),
+        )
+        | Q(
+            status=DatamailerOutboxStatus.PROCESSING,
+            last_attempt_at__isnull=True,
+        )
+    )
+    # Include followers of due events so one tick can advance several chunks.
+    # Leave followers of backoff, in-flight, or failed events out of the limit.
+    waiting_predecessors = reassignment_outbox_predecessors(
+        OuterRef("pk"), OuterRef("ordering_key")
+    ).exclude(due)
+    event_ids = DatamailerOutboxEvent.objects.filter(due).exclude(
+        Q(ordering_key__startswith=REASSIGNMENT_ORDERING_KEY_PREFIX)
+        & Exists(waiting_predecessors)
     )
     ordered_event_ids = event_ids.order_by("created_at", "id")
     due_ids = ordered_event_ids.values_list("id", flat=True)[:limit]

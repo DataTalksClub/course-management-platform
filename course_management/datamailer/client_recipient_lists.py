@@ -11,6 +11,7 @@ from .client_types import DatamailerRequest, DatamailerRequestData
 # Keep inline /members/reconcile only for small lists; larger lists (1.3k+)
 # can exceed CloudFront's origin timeout (504) or WAF's 8 KiB body limit.
 RECONCILE_INLINE_MAX_MEMBERS = 100
+BULK_REMOVE_MAX_KEYS = 100
 
 
 class DatamailerRecipientListClients:
@@ -68,6 +69,26 @@ class DatamailerRecipientListMemberClient:
             },
         )
         return self.request(request_data)
+
+    def bulk_remove(
+        self,
+        list_key: str,
+        source_object_keys: list[str],
+    ) -> dict[str, Any] | None:
+        if not 1 <= len(source_object_keys) <= BULK_REMOVE_MAX_KEYS:
+            raise ValueError(
+                f"Bulk removal requires between 1 and {BULK_REMOVE_MAX_KEYS} keys"
+            )
+        request_data = DatamailerRequestData(
+            method="POST",
+            path=f"/api/recipient-lists/{list_key}/members/bulk-remove",
+            json={
+                "audience": self.config.audience,
+                "client": self.config.client,
+                "source_object_keys": source_object_keys,
+            },
+        )
+        return self.member_request(request_data)
 
     def list_members(
         self,

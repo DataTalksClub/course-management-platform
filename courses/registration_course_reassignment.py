@@ -26,9 +26,8 @@ from course_management.datamailer.client import DatamailerConfig
 from course_management.datamailer.client_chunking import (
     chunk_payload_by_members,
 )
-from course_management.datamailer.keys import datamailer_ordering_key
-from course_management.datamailer.payloads.base import (
-    removed_recipient_list_member_payload,
+from course_management.datamailer.client_recipient_lists import (
+    BULK_REMOVE_MAX_KEYS,
 )
 from course_management.datamailer.payloads.registration_common import (
     registration_email,
@@ -45,6 +44,7 @@ from course_management.datamailer.recipient_list_batches import (
 )
 from course_management.datamailer_outbox import (
     DatamailerOutboxEventData,
+    REASSIGNMENT_ORDERING_KEY_PREFIX,
     enqueue_datamailer_outbox_events,
 )
 from courses.models import Course, CourseRegistration
@@ -214,9 +214,10 @@ def _reconcile_reassigned_relay(
     if config is None:
         return _RelayReconcileCounts()
 
-    run_id = uuid4().hex[:12]
+    run_id = uuid4().hex
+    ordering_key = f"{REASSIGNMENT_ORDERING_KEY_PREFIX}{campaign_slug}"
 
-    remove_events: list[DatamailerOutboxEventData] = []
+    removals_by_list: dict[str, list[str]] = {}
     for old_reg in old_snapshots:
         list_payloads = [registration_recipient_list_payload(old_reg)]
         if old_reg.status == CourseRegistration.Status.APPROVED:
@@ -225,25 +226,29 @@ def _reconcile_reassigned_relay(
                     old_reg, force=True
                 )
             )
-        ordering_key = datamailer_ordering_key(old_reg)
-        for lp in list_payloads:
-            if lp is None:
-                continue
-            member_payload = removed_recipient_list_member_payload(lp.payload)
+        for item in list_payloads:
+            if item is not None:
+                removals_by_list.setdefault(item.list_key, []).append(
+                    item.source_object_key
+                )
+
+    remove_events: list[DatamailerOutboxEventData] = []
+    for list_key, source_object_keys in removals_by_list.items():
+        for start in range(0, len(source_object_keys), BULK_REMOVE_MAX_KEYS):
+            chunk_index = start // BULK_REMOVE_MAX_KEYS + 1
             remove_events.append(
                 DatamailerOutboxEventData(
-                    event_type="recipient_list.member_remove",
+                    event_type="recipient_list.members_bulk_remove",
                     idempotency_key=(
-                        "recipient-list.member-remove:reassign:"
-                        f"{run_id}:{lp.list_key}:{lp.source_object_key}"
+                        "recipient-list.members-bulk-remove:"
+                        f"reassign:{run_id}:{list_key}:{chunk_index}"
                     ),
                     ordering_key=ordering_key,
                     payload={
-                        "list_key": lp.list_key,
-                        "source_object_key": lp.source_object_key,
-                        "member_payload": member_payload,
-                        "label": "registration_reassign",
-                        "object_id": old_reg.pk,
+                        "list_key": list_key,
+                        "source_object_keys": source_object_keys[
+                            start : start + BULK_REMOVE_MAX_KEYS
+                        ],
                     },
                     dispatch_immediately=False,
                 )
@@ -292,7 +297,7 @@ def _reconcile_reassigned_relay(
                         "recipient-list.members-bulk-upsert:"
                         f"reassign:{run_id}:{list_key}:{chunk_idx}"
                     ),
-                    ordering_key=f"campaign:{campaign_slug}",
+                    ordering_key=ordering_key,
                     payload={
                         "list_key": list_key,
                         "member_sync_payload": chunk_payload,
@@ -306,7 +311,7 @@ def _reconcile_reassigned_relay(
         enqueue_datamailer_outbox_events(all_events) if all_events else []
     )
     return _RelayReconcileCounts(
-        removed_count=len(remove_events),
+        removed_count=sum(len(keys) for keys in removals_by_list.values()),
         upserted_count=upserted_members,
         skipped_count=skipped_registrations,
         events_queued=len(enqueued),

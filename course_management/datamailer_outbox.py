@@ -16,6 +16,14 @@ RETRYABLE_STATUSES = {
     DatamailerOutboxStatus.PENDING,
     DatamailerOutboxStatus.RETRYING,
 }
+REASSIGNMENT_ORDERING_KEY_PREFIX = "registration-reassign:"
+
+
+def reassignment_outbox_predecessors(event_id, ordering_key):
+    return DatamailerOutboxEvent.objects.filter(
+        ordering_key=ordering_key,
+        pk__lt=event_id,
+    ).exclude(status=DatamailerOutboxStatus.ACKED)
 
 
 @dataclass(frozen=True)
