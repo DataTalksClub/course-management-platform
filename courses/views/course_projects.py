@@ -46,7 +46,7 @@ def get_projects_for_course(
     projects = (
         Project.objects.filter(course=course)
         .prefetch_related(submissions_prefetch)
-        .order_by("id")
+        .order_by("submission_due_date", "id")
     )
 
     for project in projects:

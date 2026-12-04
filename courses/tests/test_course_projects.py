@@ -2,6 +2,7 @@ from django.urls import reverse
 
 from courses.models import ProjectState
 from courses.tests.course_view_base import (
+    ProjectFixtureData,
     CourseDetailViewTestBase,
     credentials,
 )
@@ -66,4 +67,53 @@ class CourseProjectDisplayTest(CourseDetailViewTestBase):
         self.client.login(username="submitted@test.com", password="12345")
         self.assert_course_page_contains_deadline(
             pr_project.peer_review_due_date
+        )
+
+
+class CourseProjectOrderingTest(CourseDetailViewTestBase):
+    def create_capstone(self, slug, days, state=None):
+        return self.create_project(
+            ProjectFixtureData(
+                title=f"Capstone {slug}",
+                slug=slug,
+                state=state or ProjectState.COLLECTING_SUBMISSIONS.value,
+                submission_days=days,
+            )
+        )
+
+    def displayed_slugs(self, response):
+        return [
+            p.slug
+            for p in response.context["projects"]
+            if p.slug.startswith("cap-")
+        ]
+
+    def test_projects_sorted_by_submission_deadline_not_insertion(self):
+        self.create_capstone("cap-1", 30)
+        self.create_capstone("cap-2", 60)
+        self.create_capstone("cap-0", 10)
+
+        expected = ["cap-0", "cap-1", "cap-2"]
+        response = self.client.get(self.course_url())
+        self.assertEqual(self.displayed_slugs(response), expected)
+
+        content = response.content.decode()
+        positions = [
+            content.index(f"Capstone {slug}") for slug in expected
+        ]
+        self.assertEqual(positions, sorted(positions))
+
+        self.client.login(**credentials)
+        response = self.client.get(self.course_url())
+        self.assertEqual(self.displayed_slugs(response), expected)
+
+    def test_equal_deadlines_fall_back_to_id(self):
+        first = self.create_capstone("cap-b", 20)
+        second = self.create_capstone("cap-a", 20)
+        second.submission_due_date = first.submission_due_date
+        second.save()
+
+        response = self.client.get(self.course_url())
+        self.assertEqual(
+            self.displayed_slugs(response), ["cap-b", "cap-a"]
         )
