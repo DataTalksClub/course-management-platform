@@ -155,6 +155,12 @@ urlpatterns = [
     ),
     path(
         "registration-campaigns/<slug:campaign_slug>/registrations/"
+        "reassign-course/",
+        registration_campaigns.registration_campaign_reassign_course_view,
+        name="api_registration_campaign_reassign_course",
+    ),
+    path(
+        "registration-campaigns/<slug:campaign_slug>/registrations/"
         "<int:registration_id>/",
         registration_campaigns.registration_campaign_registration_detail_view,
         name="api_registration_campaign_registration_detail",

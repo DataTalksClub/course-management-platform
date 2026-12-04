@@ -301,6 +301,60 @@ COURSE_REGISTRATIONS_REJECT_BATCH_RESULT_SCHEMA = {
     },
 }
 
+COURSE_REGISTRATION_REASSIGN_COURSE_SCHEMA = {
+    "type": "object",
+    "required": ["to_course"],
+    "additionalProperties": False,
+    "properties": {
+        "from_course": {"type": ["string", "null"]},
+        "to_course": {"type": ["string", "null"]},
+        "created_from": {"type": ["string", "null"], "format": "date-time"},
+        "created_before": {"type": ["string", "null"], "format": "date-time"},
+        "registration_ids": {
+            "type": ["array", "null"],
+            "items": {"type": "integer"},
+        },
+        "reconcile_relay": {"type": "boolean", "default": True},
+        "dry_run": {"type": "boolean", "default": True},
+    },
+}
+
+COURSE_REGISTRATION_REASSIGN_COURSE_RESULT_SCHEMA = {
+    "type": "object",
+    "required": [
+        "applied",
+        "campaign",
+        "from_course",
+        "to_course",
+        "campaign_total",
+        "matched_count",
+        "eligible_count",
+        "reassigned_count",
+        "retained_count",
+        "target_count_before",
+        "target_count_after",
+        "relay_removed_count",
+        "relay_upserted_count",
+        "emails_queued",
+    ],
+    "properties": {
+        "applied": {"type": "boolean"},
+        "campaign": {"type": "string"},
+        "from_course": {"type": ["string", "null"]},
+        "to_course": {"type": ["string", "null"]},
+        "campaign_total": {"type": "integer"},
+        "matched_count": {"type": "integer"},
+        "eligible_count": {"type": "integer"},
+        "reassigned_count": {"type": "integer"},
+        "retained_count": {"type": "integer"},
+        "target_count_before": {"type": "integer"},
+        "target_count_after": {"type": "integer"},
+        "relay_removed_count": {"type": "integer"},
+        "relay_upserted_count": {"type": "integer"},
+        "emails_queued": {"type": "integer"},
+    },
+}
+
 COURSE_SCHEMAS = {
     "Error": {
         "type": "object",
@@ -424,5 +478,11 @@ COURSE_SCHEMAS = {
     "CourseRegistrationChangeEmail": COURSE_REGISTRATION_CHANGE_EMAIL_SCHEMA,
     "CourseRegistrationChangeEmailResult": (
         COURSE_REGISTRATION_CHANGE_EMAIL_RESULT_SCHEMA
+    ),
+    "CourseRegistrationReassignCourse": (
+        COURSE_REGISTRATION_REASSIGN_COURSE_SCHEMA
+    ),
+    "CourseRegistrationReassignCourseResult": (
+        COURSE_REGISTRATION_REASSIGN_COURSE_RESULT_SCHEMA
     ),
 }

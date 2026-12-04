@@ -476,6 +476,36 @@ COURSE_PATHS_BY_URL_NAME = {
     "api_registration_campaign_reject_batch": {
         "post": COURSE_REGISTRATIONS_REJECT_BATCH_OPERATION,
     },
+    "api_registration_campaign_reassign_course": {
+        "post": operation(
+            OperationData(
+                "api_registration_campaign_reassign_course",
+                ["Registration Campaigns"],
+                "Reassign campaign registrations to another course or waitlist",
+                {
+                    "200": response(
+                        "Course reassignment result",
+                        ref("CourseRegistrationReassignCourseResult"),
+                    ),
+                    "400": INVALID_REQUEST_RESPONSE,
+                    "404": REGISTRATION_CAMPAIGN_NOT_FOUND_RESPONSE,
+                    "409": response(
+                        "Source and target courses are the same",
+                        ERROR_REF,
+                    ),
+                },
+                body=request_body(ref("CourseRegistrationReassignCourse")),
+                description=(
+                    "Staff-only in-place reassignment of matching "
+                    "registrations to a target course or waitlist (null). "
+                    "Preserves identity, consent, email confirmation, and "
+                    "enrollment/submission history; reconciles only eligible "
+                    "Relay list memberships without sending mail. "
+                    "dry_run=true by default."
+                ),
+            )
+        ),
+    },
     "api_registration_campaign_registration_detail": {
         "get": COURSE_REGISTRATION_DETAIL_OPERATION,
         "patch": COURSE_REGISTRATION_PATCH_OPERATION,

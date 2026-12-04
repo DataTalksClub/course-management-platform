@@ -16,6 +16,9 @@ from api.views.registration_campaign_registration_mutations import (
     reject_registrations_batch_payload,
     update_registration_payload,
 )
+from api.views.registration_campaign_course_reassignment import (
+    reassign_registration_course_payload,
+)
 from api.views.registration_campaign_email_change import (
     change_registration_email_payload,
 )
@@ -225,6 +228,24 @@ def registration_campaign_registration_change_email_view(
         id=registration_id,
     )
     payload, err = change_registration_email_payload(registration, request)
+    if err:
+        return err
+    return JsonResponse(payload)
+
+
+@token_required
+@csrf_exempt
+@require_methods("POST")
+def registration_campaign_reassign_course_view(request, campaign_slug):
+    staff_error = require_staff_token(request)
+    if staff_error:
+        return staff_error
+
+    campaign = get_object_or_404(
+        RegistrationCampaign,
+        slug=campaign_slug,
+    )
+    payload, err = reassign_registration_course_payload(campaign, request)
     if err:
         return err
     return JsonResponse(payload)
