@@ -1,4 +1,5 @@
-from django.urls import path
+from django.urls import path, re_path
+from django.views.generic.base import RedirectView
 
 from .views import course
 from .views import course_calendar
@@ -62,6 +63,15 @@ urlpatterns = [
         "<slug:course_slug>/calendar.ics",
         course_calendar.course_calendar_view,
         name="course_calendar",
+    ),
+    re_path(
+        r"^mlops-zoomcamp-2026/?$",
+        RedirectView.as_view(
+            url="https://datatalks.club/courses/mlops-zoomcamp",
+            permanent=True,
+            query_string=True,
+        ),
+        name="mlops_zoomcamp_2026_redirect",
     ),
     path(
         "<slug:course_slug>/",
