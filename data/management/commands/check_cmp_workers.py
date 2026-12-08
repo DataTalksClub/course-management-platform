@@ -7,7 +7,7 @@ from data.models import (
     DatamailerOutboxStatus,
 )
 from course_management.relay.application_notifications import (
-    approved_registrations_without_sent_notification,
+    approved_without_send_classification,
 )
 from courses.models import ApplicationNotification
 from courses.models.scoring_job import ScoringJob
@@ -47,7 +47,7 @@ def worker_alarms(now=None):
         created_at__lt=now-timezone.timedelta(seconds=600),
     ).exists():
         alarms.append('application_notifications:backlog_age')
-    if approved_registrations_without_sent_notification(now=now).exists():
+    if approved_without_send_classification(now=now)["actionable"].exists():
         alarms.append('application_notifications:approved_without_send')
     if ScoringJob.objects.filter(
         status__in=['queued', 'processing'],
@@ -62,11 +62,24 @@ def worker_alarms(now=None):
     return alarms
 
 
+def worker_info(now=None):
+    """Payload-free, non-alarming counts of verified terminal dispositions."""
+    gaps = approved_without_send_classification(now=now or timezone.now())
+    return {
+        f'approved_without_send_{name}': qs.count() for name, qs in gaps.items()
+    }
+
+
 class Command(BaseCommand):
     help = 'Independent worker success/age alarm; exits nonzero on stale work.'
 
     def handle(self, *args, **options):
-        alarms = worker_alarms()
-        self.stdout.write(json.dumps({'status':'warning' if alarms else 'ok', 'alarms':alarms}))
+        now = timezone.now()
+        alarms = worker_alarms(now=now)
+        self.stdout.write(json.dumps({
+            'status': 'warning' if alarms else 'ok',
+            'alarms': alarms,
+            'info': worker_info(now=now),
+        }))
         if alarms:
             raise CommandError('CMP worker alarm')

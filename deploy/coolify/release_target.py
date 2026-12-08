@@ -27,19 +27,42 @@ def set_migration_roles(compose_raw):
     if not isinstance(compose_raw, str):
         raise ValueError("Coolify compose must be a string")
 
-    updated = _set_service_environment(compose_raw, "web", "1")
-    return _set_service_environment(updated, "worker", "0", optional=True)
+    updated = _set_service_environment(compose_raw, "web", "CMP_RUN_MIGRATIONS", "1")
+    return _set_service_environment(
+        updated, "worker", "CMP_RUN_MIGRATIONS", "0", optional=True
+    )
 
 
-def _set_service_environment(compose_raw, service_name, migration_mode, optional=False):
+def set_scoring_ownership(compose_raw):
+    """Make exactly one owner run scoring in the private release compose.
+
+    A dedicated ``worker`` service owns scoring when present, so web's
+    embedded loop stays off. Without one, web must run the embedded loop:
+    on 2026-12-07 an out-of-band edit set ``CMP_EMBEDDED_SCORING_WORKER: '0'``
+    on the web-only production compose, the rolling follower mirrored it to
+    public web, and nothing ran scoring. The value is written explicitly
+    (not removed) because the follower only overwrites keys it copies.
+    """
+    if not isinstance(compose_raw, str):
+        raise ValueError("Coolify compose must be a string")
+    has_worker = _service_match(compose_raw, "worker") is not None
+    return _set_service_environment(
+        compose_raw, "web", "CMP_EMBEDDED_SCORING_WORKER",
+        "0" if has_worker else "1",
+    )
+
+
+def _service_match(compose_raw, service_name):
     services = re.search(r"(?m)^services:[ \t]*(?:#.*)?$", compose_raw)
     if not services:
         raise ValueError("Coolify compose has no services mapping")
-
-    service_pattern = re.compile(
+    return re.compile(
         rf"(?m)^  {re.escape(service_name)}:[ \t]*(?:#.*)?$"
-    )
-    service_match = service_pattern.search(compose_raw, services.end())
+    ).search(compose_raw, services.end())
+
+
+def _set_service_environment(compose_raw, service_name, key, value, optional=False):
+    service_match = _service_match(compose_raw, service_name)
     if not service_match:
         if optional:
             return compose_raw
@@ -65,7 +88,7 @@ def _set_service_environment(compose_raw, service_name, migration_mode, optional
             f"{service_name} environment must use a YAML mapping"
         )
 
-    value_line = f'      CMP_RUN_MIGRATIONS: "{migration_mode}"'
+    value_line = f'      {key}: "{value}"'
     if not environment_header:
         insert_at = service_line_end + 1
         environment_lines = f"    environment:\n{value_line}\n"
@@ -93,11 +116,11 @@ def _set_service_environment(compose_raw, service_name, migration_mode, optional
 
     existing_values = list(
         re.finditer(
-            r"(?m)^      CMP_RUN_MIGRATIONS\s*:\s*.*$", environment_block
+            rf"(?m)^      {re.escape(key)}\s*:\s*.*$", environment_block
         )
     )
     if len(existing_values) > 1:
-        raise ValueError(f"{service_name} has duplicate CMP_RUN_MIGRATIONS entries")
+        raise ValueError(f"{service_name} has duplicate {key} entries")
 
     if existing_values:
         match = existing_values[0]

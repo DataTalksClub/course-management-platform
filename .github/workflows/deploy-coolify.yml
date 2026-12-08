@@ -225,6 +225,7 @@ jobs:
           from deploy.coolify.release_target import (
               service_uuid,
               set_migration_roles,
+              set_scoring_ownership,
               validate_service,
           )
 
@@ -260,6 +261,9 @@ jobs:
               # waits for the owner, and the shared follower forces public web
               # to wait as well.
               raw = set_migration_roles(svc["docker_compose_raw"])
+              # Exactly one scoring owner: dedicated worker if present, else
+              # the web entrypoint's embedded loop (mirrored to public web).
+              raw = set_scoring_ownership(raw)
               # Pin every service running our image (web + scoring worker).
               new, n = re.subn(
                   re.escape(prefix) + r"[^\s'\"]+",

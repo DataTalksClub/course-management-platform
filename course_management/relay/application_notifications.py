@@ -310,8 +310,9 @@ def dispatch_notification(pk, now, lease_expired):
         # Terminal: the recipient's contact state (hard bounce, unsubscribe)
         # makes delivery permanently not allowed, so no retry can succeed.
         # The applicant still needs reaching (e.g. a corrected address) —
-        # approved_registrations_without_sent_notification keeps counting
-        # them, but the retry loop and the failed-run alarm stop.
+        # approved_registrations_without_sent_notification (the staff
+        # reconciliation worklist) keeps counting them; the retry loop and
+        # worker alarms stop (check_cmp_workers reports them as info).
         error = str(exc)[:100]
         logger.info("Relay application notification suppressed id=%s error=%s", pk, error)
         ApplicationNotification.objects.filter(pk=pk).update(
@@ -376,3 +377,56 @@ def approved_registrations_without_sent_notification(
         cutoff = (now or timezone.now()) - timedelta(minutes=grace_minutes)
         qs = qs.filter(updated_at__lt=cutoff)
     return qs
+
+
+# The retired silent genmedia bulk approval (removed 2026-11-04, cdfe0e1)
+# stamped auto_approved_at just before writing its GenmediaApprovalRun row.
+RETIRED_SILENT_RUN_WINDOW = timedelta(minutes=10)
+
+
+def approved_without_send_classification(now=None, grace_minutes=10):
+    """Split approved-without-sent registrations for the worker alarm.
+
+    ``actionable`` is what the watchdog alarms on: an approval CMP should
+    deliver but has not. Two verified terminal classes are reported as
+    counts only (they remain in the reconciliation API worklist):
+
+    - ``suppressed``: Relay refused delivery for the recipient's contact
+      state (terminal SKIPPED); no CMP retry or replay can deliver it.
+    - ``retired_silent``: approved without any notification row by the
+      retired silent genmedia bulk run, which by design queued no email.
+      Its writer is gone, so no new rows can enter this class.
+
+    Neither class can clear without a learner send or record change, which
+    need the course owner's decision; alarming on them hid real outages.
+    """
+    from django.db.models import Exists, OuterRef
+    from courses.models import GenmediaApprovalRun
+
+    gaps = approved_registrations_without_sent_notification(
+        now=now, grace_minutes=grace_minutes
+    )
+    approval_rows = ApplicationNotification.objects.filter(
+        registration=OuterRef("pk"), template_key="application-approved",
+    )
+    gaps = gaps.annotate(
+        has_approval_row=Exists(approval_rows),
+        has_suppressed_row=Exists(approval_rows.filter(
+            status=ApplicationNotification.Status.SKIPPED,
+        )),
+    )
+    silent_window = Q(pk__in=[])
+    for run_created_at in GenmediaApprovalRun.objects.values_list(
+        "created_at", flat=True
+    ):
+        silent_window |= Q(
+            auto_approved_at__gte=run_created_at - RETIRED_SILENT_RUN_WINDOW,
+            auto_approved_at__lte=run_created_at,
+        )
+    suppressed = Q(has_suppressed_row=True)
+    retired_silent = Q(has_approval_row=False) & silent_window
+    return {
+        "actionable": gaps.exclude(suppressed).exclude(retired_silent),
+        "suppressed": gaps.filter(suppressed),
+        "retired_silent": gaps.exclude(suppressed).filter(retired_silent),
+    }

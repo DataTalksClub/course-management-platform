@@ -47,7 +47,9 @@ import json, sys
 jobs = ("outbox", "health", "reminders", "digest", "scoring")
 allowed = {f"{job}:{kind}" for job in jobs for kind in ("success_stale", "failed")}
 allowed.update(("outbox:backlog_age", "application_notifications:failed",
-                "application_notifications:backlog_age", "scoring:backlog_age", "scoring:stuck"))
+                "application_notifications:backlog_age",
+                "application_notifications:approved_without_send",
+                "scoring:backlog_age", "scoring:stuck"))
 labels = set()
 for line in sys.stdin:
     try:

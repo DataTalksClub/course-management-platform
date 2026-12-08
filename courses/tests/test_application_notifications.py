@@ -340,3 +340,136 @@ class ApplicationNotificationTests(RegistrationCampaignBase):
         )
         alarms = worker_alarms(now=now)
         self.assertIn("application_notifications:approved_without_send", alarms)
+
+
+@override_settings(
+    RELAY_URL="https://relay.example.com",
+    RELAY_API_KEY="test-key",
+    RELAY_CLIENT="dtc-courses",
+    RELAY_AUDIENCE="dtc-courses",
+)
+class ApprovedWithoutSendClassificationTests(RegistrationCampaignBase):
+    """2026-12-08 alarm: terminal dispositions kept the watchdog red for weeks.
+
+    Production had exactly three approved registrations without a sent
+    approval: two approved by the retired silent genmedia bulk run
+    (2026-11-03, bulk_update by design, no email) and one whose approval
+    Relay refused as suppressed (terminal SKIPPED). Neither class is a CMP
+    delivery fault and neither can clear without a learner send or record
+    mutation, so a permanent alarm masked the real scoring outage. They stay
+    visible as non-alarming counts and in the reconciliation API; a genuine
+    unqueued approval still alarms.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from data.management.commands.check_cmp_workers import LIMITS
+        from data.models import CmpJobState
+
+        self.now = timezone.now()
+        for job in LIMITS:
+            CmpJobState.objects.update_or_create(
+                job=job,
+                defaults={"last_success_at": self.now, "last_failed_at": None},
+            )
+
+    def approved(self, email, auto_approved_at=None):
+        from datetime import timedelta
+
+        registration = CourseRegistration.objects.create(
+            campaign=self.campaign,
+            email=email,
+            name="Applicant",
+            country="Germany",
+            region="Europe",
+            role=CourseRegistration.Role.DATA_ENGINEER,
+        )
+        # Silent paths bypass the model lifecycle (no notification row).
+        CourseRegistration.objects.filter(pk=registration.pk).update(
+            status=CourseRegistration.Status.APPROVED,
+            updated_at=self.now - timedelta(days=20),
+            auto_approved_at=auto_approved_at,
+        )
+        return registration
+
+    def alarms(self):
+        from data.management.commands.check_cmp_workers import worker_alarms
+
+        return worker_alarms(now=self.now)
+
+    def retired_run(self, approved_at):
+        from datetime import timedelta
+        from courses.models import GenmediaApprovalRun
+
+        run = GenmediaApprovalRun.objects.create(
+            date=approved_at.date(), status="completed", approved_count=2,
+        )
+        GenmediaApprovalRun.objects.filter(pk=run.pk).update(
+            created_at=approved_at + timedelta(milliseconds=319),
+        )
+
+    def test_retired_silent_bulk_approval_is_informational_not_alarm(self):
+        from datetime import timedelta
+        from data.management.commands.check_cmp_workers import worker_info
+
+        approved_at = self.now - timedelta(days=35)
+        self.retired_run(approved_at)
+        self.approved("silent1@example.com", auto_approved_at=approved_at)
+        self.approved("silent2@example.com", auto_approved_at=approved_at)
+
+        self.assertNotIn(
+            "application_notifications:approved_without_send", self.alarms()
+        )
+        info = worker_info(now=self.now)
+        self.assertEqual(info["approved_without_send_retired_silent"], 2)
+        self.assertEqual(info["approved_without_send_actionable"], 0)
+
+    def test_relay_suppressed_approval_is_informational_not_alarm(self):
+        from courses.models import ApplicationNotification
+        from data.management.commands.check_cmp_workers import worker_info
+
+        registration = self.approved("suppressed@example.com")
+        ApplicationNotification.objects.create(
+            registration=registration,
+            decision_sequence=1,
+            recipient="suppressed@example.com",
+            template_key="application-approved",
+            status=ApplicationNotification.Status.SKIPPED,
+            last_error="relay_suppressed:suppressed",
+        )
+
+        self.assertNotIn(
+            "application_notifications:approved_without_send", self.alarms()
+        )
+        self.assertEqual(
+            worker_info(now=self.now)["approved_without_send_suppressed"], 1
+        )
+
+    def test_unqueued_approval_outside_retired_run_still_alarms(self):
+        from datetime import timedelta
+
+        approved_at = self.now - timedelta(days=35)
+        self.retired_run(approved_at)
+        # Same campaign, but approved a day after the retired run.
+        self.approved(
+            "later@example.com", auto_approved_at=approved_at + timedelta(days=1)
+        )
+
+        self.assertIn(
+            "application_notifications:approved_without_send", self.alarms()
+        )
+
+    def test_reconciliation_still_counts_terminal_dispositions(self):
+        from datetime import timedelta
+        from course_management.relay.application_notifications import (
+            approved_registrations_without_sent_notification,
+        )
+
+        approved_at = self.now - timedelta(days=35)
+        self.retired_run(approved_at)
+        self.approved("silent@example.com", auto_approved_at=approved_at)
+
+        self.assertEqual(
+            approved_registrations_without_sent_notification(now=self.now).count(),
+            1,
+        )

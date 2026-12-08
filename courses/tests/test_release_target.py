@@ -27,3 +27,60 @@ class ReleaseTargetTests(SimpleTestCase):
             with self.assertRaises(ValueError):
                 validate_service(uuid, {"name": name}, True)
         validate_service(DEV_SERVICE_UUID, {"name": "cmp-dev"}, True)
+
+
+class ScoringOwnershipTests(SimpleTestCase):
+    """2026-12-07 19:59Z: prod web-only compose gained
+    CMP_EMBEDDED_SCORING_WORKER '0' with no worker service, the follower
+    mirrored it to public web, and nothing ran scoring
+    (scoring:success_stale). The deploy step must restore the owner."""
+
+    WEB_ONLY = (
+        "services:\n"
+        "  web:\n"
+        "    image: 'ghcr.io/x/cmp:1'\n"
+        "    environment:\n"
+        "      CMP_RUN_MIGRATIONS: '1'\n"
+        "      CMP_EMBEDDED_SCORING_WORKER: '0'\n"
+        "      VERSION: '1'\n"
+    )
+
+    def test_web_only_compose_enables_embedded_scoring(self):
+        from deploy.coolify.release_target import set_scoring_ownership
+
+        out = set_scoring_ownership(self.WEB_ONLY)
+        self.assertIn('      CMP_EMBEDDED_SCORING_WORKER: "1"\n', out)
+        self.assertNotIn("CMP_EMBEDDED_SCORING_WORKER: '0'", out)
+        self.assertIn("      VERSION: '1'\n", out)
+
+    def test_web_only_compose_without_flag_gets_explicit_enable(self):
+        from deploy.coolify.release_target import set_scoring_ownership
+
+        raw = self.WEB_ONLY.replace("      CMP_EMBEDDED_SCORING_WORKER: '0'\n", "")
+        out = set_scoring_ownership(raw)
+        # Explicit "1" so the rolling follower overwrites a stale public "0".
+        self.assertEqual(out.count("CMP_EMBEDDED_SCORING_WORKER"), 1)
+        self.assertIn('CMP_EMBEDDED_SCORING_WORKER: "1"', out)
+
+    def test_dedicated_worker_keeps_embedded_scoring_off(self):
+        from deploy.coolify.release_target import set_scoring_ownership
+
+        raw = self.WEB_ONLY.replace("'0'", "'1'") + (
+            "  worker:\n"
+            "    command: [\"python\", \"manage.py\", \"run_scoring_worker\"]\n"
+            "    environment:\n"
+            "      CMP_RUN_MIGRATIONS: '0'\n"
+        )
+        out = set_scoring_ownership(raw)
+        web = out.split("  worker:")[0]
+        self.assertIn('CMP_EMBEDDED_SCORING_WORKER: "0"', web)
+        self.assertNotIn("EMBEDDED", out.split("  worker:")[1])
+
+    def test_deploy_workflow_applies_scoring_ownership(self):
+        from pathlib import Path
+
+        workflow = (
+            Path(__file__).resolve().parents[2]
+            / ".github/workflows/deploy-coolify.yml"
+        ).read_text()
+        self.assertIn("set_scoring_ownership(", workflow)

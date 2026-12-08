@@ -85,7 +85,14 @@ Datamailer CLI.
 Payload-free alarms cover missing/stale success (outbox 300s, health 900s,
 reminders 26h, digest 26h, scoring 600s), failed last attempts, due backlog older than 300s, processing
 older than 540s (scoring backlog older than 600s, stuck scoring processing
-older than 1800s), and application-notification failures. State under `/var/lib/cmp-worker-monitor` enforces hysteresis
+older than 1800s), application-notification failures, and actionable
+approved-without-sent registrations (`application_notifications:approved_without_send`).
+Two verified terminal classes are reported only as payload-free `info`
+counts in the `check_cmp_workers` JSON and stay in the staff reconciliation
+API worklist: Relay-suppressed approvals (terminal `skipped`) and the two
+registrations approved by the retired silent genmedia bulk run of
+2026-11-03 (no notification row by design). Sending them an approval needs
+the course owner's decision; the monitor never sends or replays mail. State under `/var/lib/cmp-worker-monitor` enforces hysteresis
 via `CMP_FAIL_THRESHOLD` (default 2 consecutive failing evaluations 60s apart)
 to avoid false alarms during container replacement or rolling restarts.
 Two minute-spaced evaluations add up to 120s after a breach, plus check time
@@ -150,6 +157,17 @@ starts scoring on prod even though the prod Coolify compose only defines
 embedded loop and a dedicated worker is safe (singleton `worker_lock` +
 idempotent scoring + 10-minute stale reclaim), so adding a `worker` service
 later never double-scores.
+
+The deploy step enforces this split in Coolify's stored compose on every
+release (`release_target.set_scoring_ownership`): web gets
+`CMP_EMBEDDED_SCORING_WORKER: "1"` when the compose has no `worker` service
+and `"0"` only when one exists. The value is explicit because the rolling
+follower mirrors the private web env to public web and only overwrites keys
+it copies. 2026-12-07 incident: at 19:59:05Z an out-of-band edit outside the
+repo deploy path added `CMP_EMBEDDED_SCORING_WORKER: '0'` to the web-only
+production compose; the follower mirrored it to public web at 20:03:40Z and
+the last scoring success was 20:05:16Z. Do not set `0` on web unless a
+`worker` service is added in the same edit.
 
 The previous one-time-sync instruction (copy `worker` from
 `docker-compose.staging.yml` into the prod Coolify compose) is superseded:

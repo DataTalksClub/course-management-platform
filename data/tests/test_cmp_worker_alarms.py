@@ -37,9 +37,13 @@ class CmpWorkerAlarmTests(TestCase):
                     call_command("check_cmp_workers", stdout=output)
             else:
                 call_command("check_cmp_workers", stdout=output)
-        self.assertEqual(json.loads(output.getvalue()), {
+        result = json.loads(output.getvalue())
+        info = result.pop("info")
+        self.assertEqual(result, {
             "status": "warning" if alarms else "ok", "alarms": alarms,
         })
+        # Non-alarming, payload-free counts only.
+        self.assertTrue(all(isinstance(v, int) for v in info.values()))
 
     def test_each_stalled_job_alarms_then_recovers_after_real_success(self):
         for job, limit in LIMITS.items():
