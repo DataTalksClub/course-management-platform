@@ -276,30 +276,23 @@ class RegistrationDigestTests(RegistrationCampaignBase):
         ))
 
     def test_digest_not_due_before_berlin_0900(self):
-        from course_management.relay.registration_digest import (
-            digest_due,
-            maybe_send_scheduled_digest,
-        )
+        from course_management.relay.registration_digest import digest_due
         self.make_registration("early@example.com", now=EARLY_NOW)
         self.assertFalse(digest_due(EARLY_NOW))
-        with patch(self.request_path(), side_effect=relay_ok) as request:
-            self.assertIsNone(maybe_send_scheduled_digest(now=EARLY_NOW))
-        request.assert_not_called()
         self.assertTrue(digest_due(DUE_NOW))
 
-    def test_scheduled_digest_never_raises(self):
-        import requests
-        from course_management.relay.registration_digest import (
-            maybe_send_scheduled_digest,
-        )
-        self.make_registration("boom@example.com", now=DUE_NOW)
-        with patch(self.request_path(), side_effect=requests.Timeout("down")):
-            result = maybe_send_scheduled_digest(now=DUE_NOW)
-        self.assertFalse(result.sent)
-        self.assertEqual(result.reason, "failed")
-        self.assertFalse(
-            RegistrationDigestSend.objects.filter(date=DUE_NOW.date()).exists(),
-        )
+    def test_outbox_tick_no_longer_sends_the_digest(self):
+        # Retired 2026-12-08: the DTC website's courses.registration-digest
+        # replaced it, so the minutely tick must not email operators.
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        command = "data.management.commands.process_datamailer_outbox"
+        self.make_registration("tick@example.com", now=DUE_NOW)
+        with patch(self.request_path(), side_effect=relay_ok) as request,                 patch("django.utils.timezone.now", return_value=DUE_NOW),                 patch(f"{command}.process_application_notifications"),                 patch("course_management.relay.confirmation_reminders.process_confirmation_reminders"),                 patch(f"{command}.DatamailerConfig.from_settings", return_value=None):
+            with self.assertRaises(CommandError):
+                call_command("process_datamailer_outbox", limit=5)
+        request.assert_not_called()
+        self.assertFalse(RegistrationDigestSend.objects.exists())
 
     @override_settings(RELAY_TRANSACTIONAL_DRY_RUN=True)
     def test_digest_dry_run_accepts_render_without_message_id(self):

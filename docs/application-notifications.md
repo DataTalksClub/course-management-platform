@@ -102,8 +102,11 @@ Provision new template keys in each environment before they send:
 
 ## Daily registration digest
 
-The minutely `process_datamailer_outbox` schedule calls
-`maybe_send_scheduled_digest()`: once per Europe/Berlin day after 09:00 it
+Retired 2026-12-08: registrations moved to the DTC website, whose
+`courses.registration-digest` now sends the daily operator digest. Nothing
+schedules this one any more (the outbox tick no longer calls it and
+`check_cmp_workers` no longer watches a `digest` job); the manual command
+below still works. When run it
 sends one digest covering the previous 24h of registrations (`created_at` in
 `[now - 24h, now)`), grouped by course with per-course pending-review links.
 One `RegistrationDigestSend` row per Berlin date makes the send idempotent:
@@ -116,8 +119,7 @@ row records the decision (this is the chosen zero-case behavior). The window
 is always the literal previous 24h, so on the Europe/Berlin DST switch days
 it shifts by one hour against local midnight; the Berlin date still changes
 exactly once per day. Digest trouble never blocks the outbox: failures are logged with a sanitized error,
-emit `datamailer.health_warning`, mark the `digest` job failed for the
-`check_cmp_workers` 26h alarm, and retry on the next minute tick. Manual use:
+emit `datamailer.health_warning` and mark the `digest` job failed. Manual use:
 
 ```
 uv run python manage.py send_registration_digest --dry-run

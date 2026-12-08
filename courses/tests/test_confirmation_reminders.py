@@ -190,7 +190,7 @@ class ConfirmationReminderTests(RegistrationCampaignBase):
 
     def test_minutely_outbox_invokes_reminders(self):
         from django.core.management.base import CommandError
-        with patch("data.management.commands.process_datamailer_outbox.process_application_notifications"), patch("data.management.commands.process_datamailer_outbox.maybe_send_scheduled_digest"), patch("course_management.relay.confirmation_reminders.process_confirmation_reminders") as reminders, patch("data.management.commands.process_datamailer_outbox.DatamailerConfig.from_settings", return_value=None):
+        with patch("data.management.commands.process_datamailer_outbox.process_application_notifications"), patch("course_management.relay.confirmation_reminders.process_confirmation_reminders") as reminders, patch("data.management.commands.process_datamailer_outbox.DatamailerConfig.from_settings", return_value=None):
             with self.assertRaises(CommandError):
                 call_command("process_datamailer_outbox", limit=5)
         reminders.assert_called_once_with(limit=5)

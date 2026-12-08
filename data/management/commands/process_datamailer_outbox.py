@@ -7,9 +7,6 @@ from course_management.datamailer_outbox_runs import (
 from course_management.relay.application_notifications import (
     process_application_notifications,
 )
-from course_management.relay.registration_digest import (
-    maybe_send_scheduled_digest,
-)
 
 
 class Command(BaseCommand):
@@ -27,10 +24,9 @@ class Command(BaseCommand):
         # Application notifications have their own durable Relay-only queue.
         # Process even with missing configuration so failures remain visible.
         process_application_notifications(limit=options["limit"])
-        # Daily registration digest piggybacks on this minutely schedule:
-        # it sends at most once per Europe/Berlin day around 09:00 and never
-        # raises, so digest trouble cannot block outbox processing.
-        maybe_send_scheduled_digest()
+        # The daily registration digest no longer rides this tick:
+        # registrations moved to the DTC website, whose own digest
+        # (courses.registration-digest) replaced this one (2026-12-08).
         from course_management.relay.confirmation_reminders import process_confirmation_reminders
         process_confirmation_reminders(limit=options["limit"])
         if DatamailerConfig.from_settings() is None:

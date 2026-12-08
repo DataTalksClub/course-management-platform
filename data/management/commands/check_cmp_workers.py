@@ -12,7 +12,7 @@ from course_management.relay.application_notifications import (
 from courses.models import ApplicationNotification
 from courses.models.scoring_job import ScoringJob
 
-LIMITS = {'outbox': 300, 'health': 900, 'reminders': 26*3600, 'digest': 26*3600, 'scoring': 600}
+LIMITS = {'outbox': 300, 'health': 900, 'reminders': 26*3600, 'scoring': 600}
 
 
 def worker_alarms(now=None):

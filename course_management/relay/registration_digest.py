@@ -1,9 +1,11 @@
 """Daily registration digest email to operators through Relay.
 
 Replaces the per-registration ``application-pending-operator`` emails: new
-registrations no longer notify operators individually. Instead the minutely
-``process_datamailer_outbox`` schedule sends one digest per Europe/Berlin
-day, covering the last 24h of registrations grouped by course. When the
+registrations no longer notify operators individually. The digest is no
+longer scheduled: registrations moved to the DTC website, whose
+``courses.registration-digest`` replaced it on 2026-12-08. Only the manual
+``send_registration_digest`` command remains, covering the last 24h of
+registrations grouped by course. When the
 window holds zero registrations no email is sent (a ``skipped_empty`` row
 records the decision). Registrant-facing mail (confirmation,
 application-approved/rejected) is unchanged.
@@ -298,25 +300,3 @@ def send_registration_digest(now=None, force=False):
                 "error": type(exc).__name__,
             })
             raise
-
-
-def maybe_send_scheduled_digest(now=None):
-    """Best-effort daily digest hook for the minutely outbox schedule.
-
-    Returns a DigestResult (or None when not due). Never raises: digest
-    trouble must not block Datamailer outbox processing.
-    """
-    moment = digest_moment(now)
-    try:
-        if not digest_due(moment):
-            return None
-        return send_registration_digest(now=moment)
-    except Exception as exc:
-        logger.error(
-            "Scheduled registration digest skipped error=%s",
-            type(exc).__name__,
-        )
-        return DigestResult(
-            sent=False, reason="failed",
-            date=moment.astimezone(DIGEST_TIMEZONE).date(),
-        )

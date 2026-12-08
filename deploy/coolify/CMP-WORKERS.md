@@ -16,19 +16,14 @@ service (see "Scoring worker" below), not in a scheduled task.
 | health | hhxzn2v587ml3a0tw87xbx79 | python manage.py run_cmp_job health | every five minutes |
 | reminders | qj3p3gksnxr74mvtqofqdm0k | python manage.py run_cmp_job reminders | daily 09:00 UTC |
 | scoring | — (always-on `worker` service) | python manage.py run_cmp_job scoring | continuous loop, 5s interval |
-| digest | — (piggybacked on outbox) | maybe_send_scheduled_digest() inside process_datamailer_outbox | once per Europe/Berlin day after 09:00 Berlin |
+| digest | — (retired 2026-12-08) | none; the DTC website's `courses.registration-digest` replaced it | — |
 | genmedia | — (removed; approvals are manual via cadmin review or the API until the hetzner batch script lands) | — | — |
 
-The digest needs no Coolify task: the minutely outbox tick in the stable
-container sends at most one digest per Europe/Berlin date (07:00 UTC in
-summer CEST, 08:00 UTC in winter CET — "around 09:00 Berlin" both ways),
-covering the previous 24h of registrations grouped by course. One
-`RegistrationDigestSend` row per Berlin date plus stable per-date Relay
-idempotency keys make it idempotent across restarts and rolling overlap.
-Zero registrations in the window means no email (a `skipped_empty` row is
-recorded). Digest failures never block the outbox; they retry on the next
-minute tick. Manual trigger: `python manage.py send_registration_digest`
-(`--dry-run` prints without sending; `--force` resends with the same keys).
+The registration digest is retired (2026-12-08): registrations moved to the
+DTC website, whose `courses.registration-digest` sends the daily operator
+digest. The outbox tick no longer calls it and `check_cmp_workers` no longer
+watches a `digest` job. Manual trigger, for history only:
+`python manage.py send_registration_digest --dry-run`.
 
 The genmedia evening bulk approval was removed: it piggybacked on the
 minutely outbox tick and is replaced by an explicit hetzner cron batch
@@ -83,7 +78,7 @@ every minute, outside Coolify's scheduler. It resolves the stable service
 runner container, runs `check_cmp_workers`, and sends alerts through the
 Datamailer CLI.
 Payload-free alarms cover missing/stale success (outbox 300s, health 900s,
-reminders 26h, digest 26h, scoring 600s), failed last attempts, due backlog older than 300s, processing
+reminders 26h, scoring 600s), failed last attempts, due backlog older than 300s, processing
 older than 540s (scoring backlog older than 600s, stuck scoring processing
 older than 1800s), application-notification failures, and actionable
 approved-without-sent registrations (`application_notifications:approved_without_send`).
