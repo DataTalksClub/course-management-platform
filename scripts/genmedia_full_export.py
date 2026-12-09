@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scripts.genmedia_alerts import report_failure  # noqa: E402
+from scripts.genmedia_alerts import redact_secrets, report_failure  # noqa: E402
 from scripts.send_big_csv import flatten  # noqa: E402
 from scripts.send_campaign_export import fetch_count, fetch_status  # noqa: E402
 
@@ -100,9 +100,13 @@ def relay_bin():
     return env("RELAY_BIN", default=os.path.expanduser("~/.local/bin/relay"))
 
 
-def build_relay_command(binary, url, api_key, recipients, subject, body_text,
+def build_relay_command(binary, url, recipients, subject, body_text,
                         idempotency_key, attachments):
-    """Build one Relay send command with its recipient and CSV attachment."""
+    """Build one Relay send command with its recipient and CSV attachment.
+
+    Credentials are never passed in argv; callers supply them via environment
+    variables (RELAY_API_KEY / DATAMAILER_API_KEY).
+    """
     if len(recipients) != 1:
         raise ExportError("weekly report requires exactly one recipient")
     if len(attachments) != 1:
@@ -112,8 +116,6 @@ def build_relay_command(binary, url, api_key, recipients, subject, body_text,
         "send",
         "--url",
         url,
-        "--api-key",
-        api_key,
     ]
     for recipient in recipients:
         command.extend(["--to", recipient])
@@ -132,6 +134,16 @@ def build_relay_command(binary, url, api_key, recipients, subject, body_text,
     for attachment in attachments:
         command.extend(["--attach", attachment])
     return command
+
+
+def build_relay_env(url, api_key, base_env=None):
+    """Build subprocess environment passing Relay credentials out of argv."""
+    relay_env = dict(os.environ if base_env is None else base_env)
+    relay_env["RELAY_URL"] = url
+    relay_env["DATAMAILER_URL"] = url
+    relay_env["RELAY_API_KEY"] = api_key
+    relay_env["DATAMAILER_API_KEY"] = api_key
+    return relay_env
 
 
 def fetch_all(base_url, token, campaign):
@@ -253,13 +265,13 @@ def run(dry_run=False, now=None):
     command = build_relay_command(
         relay_bin(),
         url,
-        api_key,
         recipients,
         weekly_subject(len(shared), report_day.isoformat()),
         weekly_body(len(shared), report_day.isoformat()),
         f"genmedia-weekly-report:{report_day.isoformat()}",
         [csv_path],
     )
+    relay_env = build_relay_env(url, api_key)
     try:
         completed = subprocess.run(
             command,
@@ -267,21 +279,24 @@ def run(dry_run=False, now=None):
             capture_output=True,
             text=True,
             timeout=RELAY_TIMEOUT_SECONDS,
+            env=relay_env,
         )
     except subprocess.TimeoutExpired:
         raise ExportError(
             f"Relay send timed out after {RELAY_TIMEOUT_SECONDS} seconds"
         ) from None
     except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "").strip()[:500]
+        detail = redact_secrets((exc.stderr or exc.stdout or "").strip())[:500]
         suffix = f": {detail}" if detail else " (no Relay error output)"
         raise ExportError(
             f"Relay send exited with status {exc.returncode}{suffix}"
         ) from None
     except OSError as exc:
-        raise ExportError(f"could not start Relay CLI: {exc}") from None
+        raise ExportError(
+            f"could not start Relay CLI: {redact_secrets(exc)}"
+        ) from None
 
-    print(completed.stdout.strip())
+    print(redact_secrets(completed.stdout.strip()))
     print(f"sent one weekly report with one CSV to {recipients[0]}")
 
 

@@ -27,7 +27,7 @@ from courses.genmedia_policy import (  # noqa: E402
     CAMPAIGN_SLUG,
     excluded_reason,
 )
-from scripts.genmedia_alerts import report_failure  # noqa: E402
+from scripts.genmedia_alerts import redact_secrets, report_failure  # noqa: E402
 
 BERLIN = ZoneInfo(AUTO_APPROVAL_TIMEZONE)
 BATCH_SIZE = 100
@@ -65,11 +65,13 @@ def api(method, path, token, base_url, payload=None, timeout=30):
             timeout=timeout,
         )
     except requests.RequestException as exc:
-        raise BatchError(f"API {method} {path} unreachable: {exc}") from exc
+        raise BatchError(
+            f"API {method} {path} unreachable: {redact_secrets(exc)}"
+        ) from exc
     if response.status_code >= 400:
         raise BatchError(
             f"API {method} {path} returned {response.status_code}: "
-            f"{response.text[:300]}"
+            f"{redact_secrets(response.text[:300])}"
         )
     return response.json()
 
@@ -239,8 +241,11 @@ def main(argv):
             if not dry_run:
                 notify_failure(day_label, exc)
         except Exception as alert_exc:  # noqa: BLE001
-            print(f"failure alert also failed: {alert_exc}", file=sys.stderr)
-        print(f"FAILED: {exc}", file=sys.stderr)
+            print(
+                f"failure alert also failed: {redact_secrets(alert_exc)}",
+                file=sys.stderr,
+            )
+        print(f"FAILED: {redact_secrets(exc)}", file=sys.stderr)
         return 1
     return 0
 

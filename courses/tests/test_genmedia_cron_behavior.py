@@ -11,8 +11,8 @@ from zoneinfo import ZoneInfo
 
 from django.test import SimpleTestCase
 
-from scripts.genmedia_evening_batch import run as run_daily_batch
-from scripts.genmedia_alerts import report_failure
+from scripts.genmedia_evening_batch import BatchError, api as batch_api, run as run_daily_batch
+from scripts.genmedia_alerts import redact_secrets, report_failure
 from scripts.genmedia_full_export import (
     ExportError,
     main as main_full_export,
@@ -102,6 +102,11 @@ class GenmediaCronBehaviorTestCase(SimpleTestCase):
 
         self.assertEqual(send_command.call_count, 1)
         command = send_command.call_args.args[0]
+        self.assertNotIn("--api-key", command)
+        self.assertNotIn("test-key", command)
+        call_env = send_command.call_args.kwargs.get("env") or {}
+        self.assertEqual(call_env.get("RELAY_API_KEY"), "test-key")
+        self.assertEqual(call_env.get("DATAMAILER_API_KEY"), "test-key")
         self.assertEqual(command.count("--to"), 1)
         self.assertIn("mnrozhkov@nebius.com", command)
         self.assertEqual(command.count("--attach"), 1)
@@ -220,6 +225,77 @@ class GenmediaCronBehaviorTestCase(SimpleTestCase):
         self.assertEqual(
             run_command.call_args_list[1].kwargs["env"]["PRINCIPAL_ALERT_TO"],
             "dev@dtcdev.click",
+        )
+
+    @patch("scripts.genmedia_alerts.subprocess.run")
+    def test_failure_alert_and_export_errors_redact_credentials(self, run_command):
+        secret_relay = "relay_FakeSecretToken1234567890"
+        secret_cmp = "cmp_secret_token_999"
+        err_text = (
+            f"cmd --api-key {secret_relay} failed; "
+            f"Authorization: Bearer {secret_relay}; "
+            f"Token {secret_cmp}; DATAMAILER_API_KEY={secret_relay}"
+        )
+        with patch(
+            "scripts.genmedia_alerts.DEFAULT_ALERT_COMMAND",
+            "/fake/principal-alert.sh",
+        ), patch("sys.stderr", new_callable=__import__("io").StringIO) as stderr:
+            report_failure("Genmedia weekly report", ExportError(err_text))
+
+        self.assertNotIn(secret_relay, stderr.getvalue())
+        self.assertNotIn(secret_cmp, stderr.getvalue())
+        logger_msg = run_command.call_args_list[0].args[0][-1]
+        alert_msg = run_command.call_args_list[1].kwargs["env"]["PING_ALERT_MESSAGE"]
+        for emitted in (stderr.getvalue(), logger_msg, alert_msg):
+            self.assertNotIn(secret_relay, emitted)
+            self.assertNotIn(secret_cmp, emitted)
+            self.assertIn("[REDACTED]", emitted)
+
+    @patch("scripts.genmedia_full_export.report_failure")
+    @patch("scripts.genmedia_full_export.fetch_all", return_value=[])
+    @patch(
+        "scripts.genmedia_full_export.subprocess.run",
+        side_effect=subprocess.CalledProcessError(
+            1,
+            ["relay", "send"],
+            stderr="auth failed for relay_SecretInStderr987654",
+        ),
+    )
+    def test_weekly_send_error_redacts_relay_secret_from_stderr(
+        self, _send_command, _fetch_all, alert
+    ):
+        with patch.dict(
+            os.environ,
+            {
+                "CMP_BASE_URL": "https://cmp.example",
+                "CMP_API_TOKEN": "test",
+                "DATAMAILER_API_KEY": "relay_SecretInEnv123456",
+                "GENMEDIA_WEEKLY_REPORT_TO": "mnrozhkov@nebius.com",
+            },
+        ), patch("os.makedirs"), patch("builtins.open", mock_open()), patch(
+            "os.path.getsize", return_value=128
+        ):
+            result = main_full_export([], now=WEEKLY_RUN_AT)
+
+        self.assertEqual(result, 1)
+        alert.assert_called_once()
+        reported = str(alert.call_args.args[1])
+        self.assertNotIn("relay_SecretInStderr987654", reported)
+        self.assertNotIn("relay_SecretInEnv123456", reported)
+        self.assertIn("relay_[REDACTED]", reported)
+
+    @patch("scripts.genmedia_evening_batch.requests.request")
+    def test_evening_batch_api_redacts_secrets_in_errors(self, mock_request):
+        mock_request.return_value.status_code = 401
+        mock_request.return_value.text = "Invalid Token secret-cmp-123 and relay_Leak456"
+        with self.assertRaises(BatchError) as ctx:
+            batch_api("GET", "/api/test/", "secret-cmp-123", "https://cmp.example")
+        self.assertNotIn("secret-cmp-123", str(ctx.exception))
+        self.assertNotIn("relay_Leak456", str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+        self.assertEqual(
+            redact_secrets("relay_abc123"),
+            "relay_[REDACTED]",
         )
 
 

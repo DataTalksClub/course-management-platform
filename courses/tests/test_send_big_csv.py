@@ -108,11 +108,12 @@ class CampaignExportTextTestCase(SimpleTestCase):
 class FullExportCommandTestCase(SimpleTestCase):
     def test_single_call_single_recipient_with_one_attachment(self):
         command = build_relay_command(
-            'relay', 'https://relay.example.com', 'KEY',
+            'relay', 'https://relay.example.com',
             ['misha@example.com'],
             'Subject', 'Body', 'idem-1', ['/tmp/x.csv'],
         )
         self.assertEqual(command[:4], ['relay', 'send', '--url', 'https://relay.example.com'])
+        self.assertNotIn('--api-key', command)
         self.assertEqual(command.count('--to'), 1)
         self.assertIn('misha@example.com', command)
         self.assertEqual(command.count('--attach'), 1)
@@ -122,13 +123,13 @@ class FullExportCommandTestCase(SimpleTestCase):
     def test_rejects_multiple_recipients_or_attachments(self):
         with self.assertRaisesRegex(ExportError, "exactly one recipient"):
             build_relay_command(
-                'relay', 'https://relay.example.com', 'KEY',
+                'relay', 'https://relay.example.com',
                 ['one@example.com', 'two@example.com'],
                 'Subject', 'Body', 'idem-1', ['/tmp/x.csv'],
             )
         with self.assertRaisesRegex(ExportError, "exactly one attachment"):
             build_relay_command(
-                'relay', 'https://relay.example.com', 'KEY',
+                'relay', 'https://relay.example.com',
                 ['one@example.com'], 'Subject', 'Body', 'idem-1',
                 ['/tmp/x.csv', '/tmp/y.csv'],
             )
